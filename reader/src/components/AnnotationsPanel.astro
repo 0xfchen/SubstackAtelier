@@ -40,6 +40,24 @@ const { slug = '' } = Astro.props;
       </button>
     </div>
   </div>
+  <div
+    class="annotations-sync-bar"
+    id="annotations-sync-status"
+    data-status="confirmed"
+    role="status"
+    aria-live="polite"
+    hidden
+  >
+    <span class="annotations-sync-message" id="annotations-sync-message"></span>
+    <button
+      type="button"
+      class="annotations-sync-retry"
+      id="annotations-sync-retry"
+      hidden
+    >
+      Retry
+    </button>
+  </div>
   <div class="annotations-drawer-body" id="annotations-drawer-body">
     <div class="annotations-empty-state" id="annotations-empty-state">
       <div class="annotations-empty-icon">📝</div>
@@ -51,7 +69,7 @@ const { slug = '' } = Astro.props;
     <div
       class="annotations-list"
       id="annotations-list"
-      style="display: none; display: flex; flex-direction: column; gap: var(--space-3);"
+      style="display: none; flex-direction: column; gap: var(--space-3);"
     >
     </div>
   </div>

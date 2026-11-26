@@ -18,10 +18,13 @@ import {
   mountAnnotations,
   extractSelectionQuote,
   AnnotationManager,
+  createAnnotationApiAdapter,
   type Annotation,
   type TextNodeMapping,
   STORAGE_KEY,
+  PENDING_STORAGE_KEY,
 } from '../annotations';
+import { ANNOTATION_LIMITS } from '../../utils/annotation-limits';
 
 // ============================================================================
 // Lightweight DOM Mock for Node / Vitest
@@ -129,6 +132,14 @@ class MockElement extends MockNode {
   };
   style: Record<string, string> = {};
   listeners = new Map<string, ((...args: unknown[]) => void)[]>();
+  focusCount = 0;
+
+  focus() {
+    this.focusCount += 1;
+    if ((global as any).document) {
+      (global as any).document.activeElement = this;
+    }
+  }
 
   addEventListener(event: string, fn: (...args: unknown[]) => void) {
     if (!this.listeners.has(event)) this.listeners.set(event, []);
@@ -322,6 +333,9 @@ function setupTestEnvironment() {
   };
 
   (global as any).window = {
+    navigator: {
+      locks: { request: (_name: string, task: () => Promise<void>) => task() },
+    },
     localStorage: {
       getItem: vi.fn((key: string) => mockStorage.get(key) ?? null),
       setItem: vi.fn((key: string, value: string) => {
@@ -570,12 +584,7 @@ describe('annotations module', () => {
       'The quick brown fox jumps over the lazy dog. Fox jumps are majestic and fast. Another fox.';
 
     it('returns exact context match when prefix and suffix match', () => {
-      const match = findTextMatch(
-        documentText,
-        'brown fox',
-        'The quick ',
-        ' jumps over'
-      );
+      const match = findTextMatch(documentText, 'brown fox', 'The quick ', ' jumps over');
       expect(match).not.toBeNull();
       expect(match?.start).toBe(10);
       expect(match?.end).toBe(19);
@@ -691,9 +700,7 @@ describe('annotations module', () => {
       const textNode = new MockText('The quick brown fox jumps');
       container.appendChild(textNode);
 
-      const textNodes: TextNodeMapping[] = [
-        { node: textNode as any, start: 0, end: 25 },
-      ];
+      const textNodes: TextNodeMapping[] = [{ node: textNode as any, start: 0, end: 25 }];
 
       const annotation: Annotation = {
         id: 'ann_test_wrap',
@@ -787,43 +794,443 @@ describe('annotations module', () => {
   // 10. AnnotationManager Controller Lifecycle
   // --------------------------------------------------------------------------
   describe('AnnotationManager', () => {
-    it('initializes from local storage and updates annotations list', async () => {
-      const container = new MockElement('div');
-      const textNode = new MockText('Article content paragraph for test.');
-      container.appendChild(textNode);
+    it.each(['text', 'note'] as const)(
+      'rejects oversized %s before storing or sending a create',
+      async (oversizedField) => {
+        const selectionText =
+          oversizedField === 'text' ? 'x'.repeat(ANNOTATION_LIMITS.text + 1) : 'selected text';
+        const container = new MockElement('div');
+        const textNode = new MockText(selectionText);
+        container.appendChild(textNode);
+        const removeAllRanges = vi.fn();
+        (global as any).window.getSelection = () => ({
+          rangeCount: 1,
+          isCollapsed: false,
+          removeAllRanges,
+          getRangeAt: () => ({
+            commonAncestorContainer: container,
+            startContainer: textNode,
+            startOffset: 0,
+            endContainer: textNode,
+            endOffset: selectionText.length,
+            toString: () => selectionText,
+          }),
+        });
+        const manager = new AnnotationManager('author/oversized-input', container as any);
+        const result = await manager.addAnnotation(
+          'yellow',
+          oversizedField === 'note' ? 'x'.repeat(ANNOTATION_LIMITS.note + 1) : undefined
+        );
+        expect(result).toBeNull();
+        expect(mockStorage.get(PENDING_STORAGE_KEY)).toBeUndefined();
+        expect((global as any).fetch).not.toHaveBeenCalled();
+        expect(removeAllRanges).not.toHaveBeenCalled();
+        expect(manager.getPersistenceStatus().kind).toBe('sync-error');
+        manager.destroy();
+      }
+    );
 
+    it('rejects an oversized note edit while preserving the confirmed annotation', async () => {
+      const annotation: Annotation = {
+        id: 'existing',
+        text: 'selected text',
+        prefix: '',
+        suffix: '',
+        color: 'yellow',
+        note: 'original note',
+        createdAt: '2026-11-24T10:00:00Z',
+        updatedAt: '2026-11-24T10:00:00Z',
+      };
+      const container = new MockElement('div');
+      container.appendChild(new MockText(annotation.text));
+      (global as any).fetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => [annotation],
+      });
+      const manager = new AnnotationManager('author/oversized-edit', container as any);
+      await manager.init();
+      expect(
+        await manager.updateAnnotation(annotation.id, {
+          note: 'x'.repeat(ANNOTATION_LIMITS.note + 1),
+        })
+      ).toBe(false);
+      expect(manager.getAnnotations()[0].note).toBe('original note');
+      expect(mockStorage.get(PENDING_STORAGE_KEY)).toBeUndefined();
+      expect((global as any).fetch).toHaveBeenCalledTimes(1);
+      manager.destroy();
+    });
+
+    it('treats server GET as authoritative over stale cache and completes update/delete persistence flow', async () => {
+      const container = new MockElement('div');
+      container.appendChild(new MockText('Article content paragraph for test.'));
+
+      const confirmedAnnotation: Annotation = {
+        id: 'ann_mgr',
+        text: 'Article content',
+        prefix: '',
+        suffix: '',
+        color: 'blue',
+        createdAt: '2026-09-27T10:00:00Z',
+        updatedAt: '2026-09-27T10:00:00Z',
+      };
+
+      // Stale cached item absent from server snapshot must stay deleted
       saveLocalAnnotations('author/post-1', [
         {
-          id: 'ann_mgr',
-          text: 'Article content',
-          prefix: '',
-          suffix: '',
-          color: 'blue',
-          createdAt: '2026-09-27T10:00:00Z',
-          updatedAt: '2026-09-27T10:00:00Z',
+          ...confirmedAnnotation,
+          id: 'ann_stale_deleted',
         },
       ]);
 
       (global as any).fetch.mockResolvedValueOnce({
         ok: true,
-        json: async () => [],
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => [confirmedAnnotation],
       });
 
       const manager = new AnnotationManager('author/post-1', container as any);
       await manager.init();
 
       expect(manager.getAnnotations()).toHaveLength(1);
-      expect(manager.getAnnotations()[0].text).toBe('Article content');
+      expect(manager.getAnnotations()[0].id).toBe('ann_mgr');
+      expect(getLocalAnnotations('author/post-1').map((a) => a.id)).toEqual(['ann_mgr']);
 
       // Update annotation
+      (global as any).fetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          ok: true,
+          annotation: {
+            ...confirmedAnnotation,
+            color: 'pink',
+            note: 'Updated note',
+            updatedAt: '2026-09-27T11:00:00Z',
+          },
+          annotations: [
+            {
+              ...confirmedAnnotation,
+              color: 'pink',
+              note: 'Updated note',
+              updatedAt: '2026-09-27T11:00:00Z',
+            },
+          ],
+        }),
+      });
+
       await manager.updateAnnotation('ann_mgr', { color: 'pink', note: 'Updated note' });
       expect(manager.getAnnotations()[0].color).toBe('pink');
       expect(manager.getAnnotations()[0].note).toBe('Updated note');
+      expect(manager.getPersistenceStatus().kind).toBe('confirmed');
 
       // Delete annotation
+      (global as any).fetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({ ok: true, deleted: 'ann_mgr', existed: true, annotations: [] }),
+      });
+
       await manager.deleteAnnotation('ann_mgr');
       expect(manager.getAnnotations()).toHaveLength(0);
       expect(getLocalAnnotations('author/post-1')).toEqual([]);
+      expect(JSON.parse(mockStorage.get(PENDING_STORAGE_KEY) ?? '{}')).toEqual({});
+      manager.destroy();
+    });
+
+    it('renders status bar states, supports manual Retry recovery, and preserves keyboard focus', async () => {
+      const container = new MockElement('div');
+      container.appendChild(new MockText('Highlightable sentence for persistence status tests.'));
+
+      const statusBar = new MockElement('div');
+      const statusMessage = new MockElement('span');
+      const retryButton = new MockElement('button');
+      const drawerCloseButton = new MockElement('button');
+      const countBadge = new MockElement('span');
+
+      const originalGetElementById = (global as any).document.getElementById;
+      (global as any).document.getElementById = (id: string) => {
+        if (id === 'annotations-sync-status') return statusBar;
+        if (id === 'annotations-sync-message') return statusMessage;
+        if (id === 'annotations-sync-retry') return retryButton;
+        if (id === 'annotations-drawer-close') return drawerCloseButton;
+        if (id === 'post-notes-count') return countBadge;
+        return null;
+      };
+
+      try {
+        // 1. Static / preview mode (404 HTML response) -> local-only status
+        (global as any).fetch.mockResolvedValueOnce({
+          ok: false,
+          status: 404,
+          headers: { get: () => 'text/html' },
+        });
+
+        const manager = new AnnotationManager('author/post-status', container as any);
+        await manager.init();
+
+        expect(manager.getPersistenceStatus().kind).toBe('local-only');
+        expect(statusBar.getAttribute('data-status')).toBe('local-only');
+        expect(statusBar.getAttribute('hidden')).toBeNull();
+        expect(retryButton.getAttribute('hidden')).toBeNull();
+
+        // 2. Make an edit while server is unavailable (503) -> sync-error
+        (global as any).fetch.mockResolvedValueOnce({
+          ok: false,
+          status: 503,
+          headers: { get: () => 'application/json' },
+          json: async () => ({ error: 'Service unavailable' }),
+        });
+
+        // Simulate creating annotation directly via pending queue + selection mock
+        (global as any).window.getSelection = () => ({
+          rangeCount: 1,
+          isCollapsed: false,
+          getRangeAt: () => ({
+            commonAncestorContainer: container,
+            startContainer: container.childNodes[0],
+            startOffset: 0,
+            endContainer: container.childNodes[0],
+            endOffset: 13,
+            toString: () => 'Highlightable',
+          }),
+          removeAllRanges: vi.fn(),
+        });
+
+        const createdAnnotation = await manager.addAnnotation('yellow', 'Saved locally');
+        expect(createdAnnotation).not.toBeNull();
+        expect(manager.getPersistenceStatus().kind).toBe('sync-error');
+        expect(statusBar.getAttribute('data-status')).toBe('sync-error');
+        expect(countBadge.textContent).toBe('1 note');
+
+        // Focus Retry button before triggering retry recovery
+        retryButton.focus();
+        expect((global as any).document.activeElement).toBe(retryButton);
+
+        // 3. Server comes back; clicking Retry recovers to confirmed and moves focus safely
+        (global as any).fetch
+          .mockResolvedValueOnce({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              ok: true,
+              annotation: createdAnnotation,
+              annotations: [createdAnnotation],
+            }),
+          })
+          .mockResolvedValueOnce({
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [createdAnnotation],
+          });
+
+        for (const clickHandler of retryButton.listeners.get('click') ?? []) {
+          clickHandler({});
+        }
+        await vi.waitFor(() => {
+          expect(manager.getPersistenceStatus().kind).toBe('confirmed');
+        });
+
+        expect(statusBar.getAttribute('hidden')).toBe('');
+        expect(retryButton.getAttribute('hidden')).toBe('');
+        expect((global as any).document.activeElement).toBe(drawerCloseButton);
+
+        // Export still formats visible annotations accurately
+        const exportedMarkdown = formatAnnotationsAsMarkdown(
+          'Status Post',
+          manager.getAnnotations()
+        );
+        expect(exportedMarkdown).toContain('> Highlightable');
+        expect(exportedMarkdown).toContain('**Note:** Saved locally');
+
+        // 4. Storage write failure reports storage-error instead of pretending to save
+        (global as any).window.localStorage.setItem = vi.fn(() => {
+          throw new Error('QuotaExceededError');
+        });
+        const updateWhileStorageBlocked = await manager.updateAnnotation(createdAnnotation!.id, {
+          color: 'green',
+        });
+        expect(updateWhileStorageBlocked).toBe(false);
+        expect(manager.getPersistenceStatus().kind).toBe('storage-error');
+        expect(statusBar.getAttribute('data-status')).toBe('storage-error');
+
+        manager.destroy();
+      } finally {
+        (global as any).document.getElementById = originalGetElementById;
+      }
+    });
+
+    it('drops obsolete updates silently when target annotation was deleted on server', async () => {
+      const container = new MockElement('div');
+      container.appendChild(new MockText('Sentence with a highlight to delete externally.'));
+
+      const existingAnnotation: Annotation = {
+        id: 'ann_ext_del',
+        text: 'Sentence with a highlight',
+        prefix: '',
+        suffix: '',
+        color: 'blue',
+        createdAt: '2026-11-24T10:00:00Z',
+        updatedAt: '2026-11-24T10:00:00Z',
+      };
+
+      (global as any).fetch
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => [existingAnnotation],
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 404,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            ok: false,
+            obsolete: true,
+            code: 'OBSOLETE_UPDATE',
+            error: 'Annotation not found',
+            annotations: [],
+          }),
+        });
+
+      const manager = new AnnotationManager('author/post-obsolete', container as any);
+      await manager.init();
+      expect(manager.getAnnotations()).toHaveLength(1);
+
+      await manager.updateAnnotation('ann_ext_del', { note: 'Edited after remote delete' });
+      expect(manager.getAnnotations()).toEqual([]);
+      expect(manager.getPersistenceStatus().kind).toBe('confirmed');
+      expect(container.querySelectorAll('mark.annotation-highlight')).toHaveLength(0);
+      manager.destroy();
+    });
+
+    it('treats non-JSON 200 HTML fallback on DELETE as unavailable and keeps delete queued', async () => {
+      const adapter = createAnnotationApiAdapter();
+      const fetchMock = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/html; charset=utf-8' },
+      });
+      (globalThis as unknown as { fetch: typeof fetch }).fetch =
+        fetchMock as unknown as typeof fetch;
+
+      const deleteResult = await adapter.sendOperation('author/post-static', {
+        opId: 'op_del_html',
+        type: 'delete',
+        itemId: 'ann_static_1',
+        queuedAt: '2026-11-24T21:00:00Z',
+      });
+
+      expect(deleteResult).toEqual({ status: 'unavailable' });
+
+      const container = new MockElement('div');
+      container.appendChild(new MockText('Static fallback highlight paragraph.'));
+      saveLocalAnnotations('author/post-static', [
+        {
+          id: 'ann_static_1',
+          text: 'Static fallback',
+          prefix: '',
+          suffix: '',
+          color: 'yellow',
+          createdAt: '2026-11-24T20:00:00Z',
+          updatedAt: '2026-11-24T20:00:00Z',
+        },
+      ]);
+
+      const staticFetchMock = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'text/html; charset=utf-8' },
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'text/html; charset=utf-8' },
+        });
+      (globalThis as unknown as { fetch: typeof fetch }).fetch =
+        staticFetchMock as unknown as typeof fetch;
+
+      const manager = new AnnotationManager(
+        'author/post-static',
+        container as unknown as HTMLElement
+      );
+      await manager.init();
+      await manager.deleteAnnotation('ann_static_1');
+
+      expect(manager.getPersistenceStatus().kind).toBe('local-only');
+      expect(manager.getAnnotations()).toEqual([]);
+      const storedPendingMap = JSON.parse(mockStorage.get(PENDING_STORAGE_KEY) ?? '{}') as Record<
+        string,
+        Array<{ type: string; itemId: string }>
+      >;
+      expect(storedPendingMap['author/post-static']).toHaveLength(1);
+      expect(storedPendingMap['author/post-static'][0]).toMatchObject({
+        type: 'delete',
+        itemId: 'ann_static_1',
+      });
+      manager.destroy();
+    });
+
+    it('omits empty-string createdAt and updatedAt timestamps on POST payloads', async () => {
+      const adapter = createAnnotationApiAdapter();
+      const postFetchMock = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          ok: true,
+          annotation: {
+            id: 'ann_no_ts',
+            text: 'Legacy cached quote',
+            prefix: '',
+            suffix: '',
+            color: 'blue',
+            createdAt: '2026-11-24T21:35:00Z',
+            updatedAt: '2026-11-24T21:35:00Z',
+          },
+          annotations: [],
+        }),
+      });
+      (globalThis as unknown as { fetch: typeof fetch }).fetch =
+        postFetchMock as unknown as typeof fetch;
+
+      const postResult = await adapter.sendOperation('author/post-legacy', {
+        opId: 'op_create_legacy',
+        type: 'create',
+        itemId: 'ann_no_ts',
+        item: {
+          id: 'ann_no_ts',
+          text: 'Legacy cached quote',
+          prefix: '',
+          suffix: '',
+          color: 'blue',
+          createdAt: '',
+          updatedAt: '   ',
+        },
+        queuedAt: '2026-11-24T21:35:00Z',
+      });
+
+      expect(postResult.status).toBe('ok');
+      expect(postFetchMock).toHaveBeenCalledTimes(1);
+      const requestOptions = postFetchMock.mock.calls[0][1] as { body: string };
+      const parsedBody = JSON.parse(requestOptions.body) as {
+        slug: string;
+        operation: string;
+        annotation: Record<string, unknown>;
+      };
+      expect(parsedBody.slug).toBe('author/post-legacy');
+      expect(parsedBody.operation).toBe('create');
+      expect('createdAt' in parsedBody.annotation).toBe(false);
+      expect('updatedAt' in parsedBody.annotation).toBe(false);
     });
 
     it('synchronizes header badge and floating navigation notes button in updateUI', () => {
@@ -913,7 +1320,8 @@ describe('annotations module', () => {
     it('returns null if drawer has no data-slug', () => {
       const mockDrawer = new MockElement('aside');
       const originalGetElementById = (global as any).document.getElementById;
-      (global as any).document.getElementById = (id: string) => (id === 'annotations-drawer' ? mockDrawer : null);
+      (global as any).document.getElementById = (id: string) =>
+        id === 'annotations-drawer' ? mockDrawer : null;
       expect(mountAnnotations()).toBeNull();
       (global as any).document.getElementById = originalGetElementById;
     });

@@ -1,6 +1,15 @@
 import { ANNOTATION_COLORS, type AnnotationColor } from '../utils/colors';
+import { ANNOTATION_LIMITS } from '../utils/annotation-limits';
+import {
+  PersistenceController,
+  type ApiFetchResult,
+  type ApiMutationResult,
+  type PendingOperation,
+  type PersistenceApiAdapter,
+  type PersistenceStatus,
+} from './persistence';
 
-export type { AnnotationColor };
+export type { AnnotationColor, PersistenceStatus };
 
 export interface Annotation {
   id: string;
@@ -28,6 +37,260 @@ export interface TextMap {
 
 export const CONTEXT_LENGTH = 32;
 export const STORAGE_KEY = 'substack_annotations_cache_v1';
+export const PENDING_STORAGE_KEY = 'substack_annotations_pending_v1';
+
+/** Checks user-entered sizes before adding a durable operation. */
+function _validateAnnotationMutation(annotation: Annotation): string | null {
+  if (annotation.text.length > ANNOTATION_LIMITS.text) {
+    return `Select at most ${ANNOTATION_LIMITS.text.toLocaleString()} characters to highlight.`;
+  }
+  if (annotation.note && annotation.note.length > ANNOTATION_LIMITS.note) {
+    return `Keep notes within ${ANNOTATION_LIMITS.note.toLocaleString()} characters.`;
+  }
+  return null;
+}
+
+/**
+ * Validates and normalizes an annotation object from storage or API payloads.
+ */
+export function isValidAnnotation(rawValue: unknown): Annotation | null {
+  if (!rawValue || typeof rawValue !== 'object' || Array.isArray(rawValue)) {
+    return null;
+  }
+
+  const candidate = rawValue as Record<string, unknown>;
+  const { id, text, prefix, suffix, color, note, createdAt, updatedAt } = candidate;
+
+  if (typeof id !== 'string' || !id.trim()) return null;
+  if (typeof text !== 'string' || !text.trim()) return null;
+  if (
+    typeof color !== 'string' ||
+    !Object.prototype.hasOwnProperty.call(ANNOTATION_COLORS, color)
+  ) {
+    return null;
+  }
+  if (prefix !== undefined && typeof prefix !== 'string') return null;
+  if (suffix !== undefined && typeof suffix !== 'string') return null;
+  if (note !== undefined && typeof note !== 'string') return null;
+  if (createdAt !== undefined && typeof createdAt !== 'string') return null;
+  if (updatedAt !== undefined && typeof updatedAt !== 'string') return null;
+
+  const trimmedNote = typeof note === 'string' ? note.trim() : '';
+  const normalizedAnnotation: Annotation = {
+    id,
+    text,
+    prefix: prefix ?? '',
+    suffix: suffix ?? '',
+    color: color as AnnotationColor,
+    createdAt: createdAt ?? '',
+    updatedAt: updatedAt ?? '',
+  };
+  if (trimmedNote) {
+    normalizedAnnotation.note = trimmedNote;
+  }
+  return normalizedAnnotation;
+}
+
+async function _safeReadJsonResponse(response: Response): Promise<unknown> {
+  if (typeof response.json !== 'function') {
+    return null;
+  }
+  try {
+    return (await response.json()) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+function _isJsonResponse(response: Response): boolean {
+  const contentType = response.headers?.get?.('content-type');
+  if (!contentType) return true;
+  return contentType.toLowerCase().includes('json');
+}
+
+function _extractErrorMessage(payload: unknown, fallbackStatus?: number): string {
+  if (payload && typeof payload === 'object' && 'error' in payload) {
+    const errorValue = (payload as { error?: unknown }).error;
+    if (typeof errorValue === 'string' && errorValue.trim()) {
+      return errorValue;
+    }
+  }
+  return fallbackStatus ? `HTTP ${fallbackStatus}` : 'Request failed';
+}
+
+function _normalizeSnapshotList(rawList: unknown): Annotation[] | undefined {
+  if (!Array.isArray(rawList)) return undefined;
+  const validatedItems: Annotation[] = [];
+  for (const entry of rawList) {
+    const validItem = isValidAnnotation(entry);
+    if (validItem) {
+      validatedItems.push(validItem);
+    }
+  }
+  return validatedItems;
+}
+
+/**
+ * Creates the server persistence API adapter for /api/annotations.
+ */
+export function createAnnotationApiAdapter(): PersistenceApiAdapter<Annotation> {
+  return {
+    async fetchSnapshot(slug: string): Promise<ApiFetchResult<Annotation>> {
+      try {
+        const response = await fetch(`/api/annotations?slug=${encodeURIComponent(slug)}`);
+        if (!response.ok) {
+          if (response.status === 404 || response.status === 405 || response.status === 501) {
+            return { status: 'unavailable' };
+          }
+          const errorPayload = await _safeReadJsonResponse(response);
+          return {
+            status: 'error',
+            message: _extractErrorMessage(errorPayload, response.status),
+          };
+        }
+
+        if (!_isJsonResponse(response)) {
+          return { status: 'unavailable' };
+        }
+
+        const parsedPayload = await _safeReadJsonResponse(response);
+        if (!Array.isArray(parsedPayload)) {
+          return { status: 'unavailable' };
+        }
+
+        return {
+          status: 'ok',
+          items: _normalizeSnapshotList(parsedPayload) ?? [],
+        };
+      } catch (networkError) {
+        return {
+          status: 'error',
+          message: networkError instanceof Error ? networkError.message : 'Network error',
+        };
+      }
+    },
+
+    async sendOperation(
+      slug: string,
+      operation: PendingOperation<Annotation>
+    ): Promise<ApiMutationResult<Annotation>> {
+      if (operation.type === 'delete') {
+        try {
+          const response = await fetch(
+            `/api/annotations?slug=${encodeURIComponent(slug)}&id=${encodeURIComponent(operation.itemId)}`,
+            { method: 'DELETE' }
+          );
+          if (response.ok && !_isJsonResponse(response)) {
+            return { status: 'unavailable' };
+          }
+          const payload = _isJsonResponse(response) ? await _safeReadJsonResponse(response) : null;
+
+          if (response.ok) {
+            const payloadRecord =
+              payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null;
+            return {
+              status: 'ok',
+              snapshot: payloadRecord
+                ? _normalizeSnapshotList(payloadRecord.annotations)
+                : undefined,
+            };
+          }
+
+          if (response.status === 404 || response.status === 405 || response.status === 501) {
+            return { status: 'unavailable' };
+          }
+
+          if (response.status === 400 || response.status === 422) {
+            return {
+              status: 'validation-error',
+              message: _extractErrorMessage(payload, response.status),
+            };
+          }
+
+          return {
+            status: 'transient-error',
+            message: _extractErrorMessage(payload, response.status),
+          };
+        } catch (networkError) {
+          return {
+            status: 'transient-error',
+            message: networkError instanceof Error ? networkError.message : 'Network error',
+          };
+        }
+      }
+
+      if (!operation.item) {
+        return { status: 'validation-error', message: 'Missing annotation item payload' };
+      }
+
+      const { createdAt, updatedAt, ...annotationBase } = operation.item;
+      const serializedAnnotation = {
+        ...annotationBase,
+        ...(createdAt?.trim() ? { createdAt } : {}),
+        ...(updatedAt?.trim() ? { updatedAt } : {}),
+      };
+
+      try {
+        const response = await fetch('/api/annotations', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            slug,
+            annotation: serializedAnnotation,
+            operation: operation.type,
+          }),
+        });
+
+        if (response.ok && !_isJsonResponse(response)) {
+          return { status: 'unavailable' };
+        }
+
+        const payload = _isJsonResponse(response) ? await _safeReadJsonResponse(response) : null;
+        const payloadRecord =
+          payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null;
+
+        if (response.ok) {
+          return {
+            status: 'ok',
+            item: payloadRecord
+              ? (isValidAnnotation(payloadRecord.annotation) ?? undefined)
+              : undefined,
+            snapshot: payloadRecord ? _normalizeSnapshotList(payloadRecord.annotations) : undefined,
+          };
+        }
+
+        if (response.status === 404 && payloadRecord?.obsolete === true) {
+          return {
+            status: 'obsolete',
+            snapshot: _normalizeSnapshotList(payloadRecord.annotations),
+            message: _extractErrorMessage(payloadRecord, response.status),
+          };
+        }
+
+        if (response.status === 404 || response.status === 405 || response.status === 501) {
+          return { status: 'unavailable' };
+        }
+
+        if (response.status === 400 || response.status === 413 || response.status === 422) {
+          return {
+            status: 'validation-error',
+            message: _extractErrorMessage(payload, response.status),
+          };
+        }
+
+        return {
+          status: 'transient-error',
+          message: _extractErrorMessage(payload, response.status),
+        };
+      } catch (networkError) {
+        return {
+          status: 'transient-error',
+          message: networkError instanceof Error ? networkError.message : 'Network error',
+        };
+      }
+    },
+  };
+}
 
 /**
  * Generates a collision-resistant unique identifier for an annotation.
@@ -141,7 +404,9 @@ export function mergeAnnotations(local: Annotation[], server: Annotation[]): Ann
         annotationMap.set(item.id, item);
       } else {
         const localTime = new Date(item.updatedAt || item.createdAt || 0).getTime();
-        const serverTime = new Date(existingAnnotation.updatedAt || existingAnnotation.createdAt || 0).getTime();
+        const serverTime = new Date(
+          existingAnnotation.updatedAt || existingAnnotation.createdAt || 0
+        ).getTime();
         if (localTime > serverTime) {
           annotationMap.set(item.id, item);
         }
@@ -284,7 +549,10 @@ function _scoreCandidate(
 ): number {
   let score = 0;
   if (prefix) {
-    const actualPrefix = fullText.slice(Math.max(0, candidateStart - prefix.length), candidateStart);
+    const actualPrefix = fullText.slice(
+      Math.max(0, candidateStart - prefix.length),
+      candidateStart
+    );
     let matchLen = 0;
     for (let i = 1; i <= Math.min(actualPrefix.length, prefix.length); i++) {
       if (actualPrefix[actualPrefix.length - i] === prefix[prefix.length - i]) {
@@ -346,7 +614,13 @@ export function findTextMatch(
     let bestPos = candidates[0];
 
     for (const candidateOffset of candidates) {
-      const score = _scoreCandidate(fullText, candidateOffset, candidateOffset + text.length, prefix, suffix);
+      const score = _scoreCandidate(
+        fullText,
+        candidateOffset,
+        candidateOffset + text.length,
+        prefix,
+        suffix
+      );
       if (score > bestScore) {
         bestScore = score;
         bestPos = candidateOffset;
@@ -369,8 +643,11 @@ export function wrapTextRange(
   annotation: Annotation
 ): HTMLElement[] {
   const createdMarks: HTMLElement[] = [];
-  const intersectingNodes: { item: TextNodeMapping; nodeStartInFull: number; nodeEndInFull: number }[] =
-    [];
+  const intersectingNodes: {
+    item: TextNodeMapping;
+    nodeStartInFull: number;
+    nodeEndInFull: number;
+  }[] = [];
 
   for (const item of textNodes) {
     if (item.end > start && item.start < end) {
@@ -531,47 +808,99 @@ export class AnnotationManager {
   private slug: string;
   private container: HTMLElement;
   private annotations: Annotation[] = [];
+  private persistence: PersistenceController<Annotation>;
+  private persistenceStatus: PersistenceStatus = {
+    kind: 'confirmed',
+    pendingCount: 0,
+    message: '',
+    canRetry: false,
+  };
+  private eventsBound = false;
   private activeAnnotationId: string | null = null;
   private pendingSelection: { text: string; prefix: string; suffix: string } | null = null;
 
   constructor(slug: string, container: HTMLElement) {
     this.slug = slug;
     this.container = container;
+    this.persistence = new PersistenceController<Annotation>({
+      scopeKey: slug,
+      cacheStorageKey: STORAGE_KEY,
+      pendingStorageKey: PENDING_STORAGE_KEY,
+      getItemId: (annotation) => annotation.id,
+      validateItem: isValidAnnotation,
+      validateMutationItem: _validateAnnotationMutation,
+      api: createAnnotationApiAdapter(),
+      onStateChange: (nextAnnotations, nextStatus) => {
+        this._handlePersistenceStateChange(nextAnnotations, nextStatus);
+      },
+    });
   }
 
   /**
-   * Initializes the manager, attaches event listeners, and loads initial state.
+   * Initializes the manager, attaches event listeners, and loads durable/server state.
    */
   public async init(): Promise<void> {
-    this.annotations = getLocalAnnotations(this.slug);
-    if (this.annotations.length > 0) {
-      renderAnnotations(this.container, this.annotations);
+    if (!this.eventsBound) {
+      this.bindEvents();
+      this.eventsBound = true;
     }
-    this.updateUI();
-
-    this.bindEvents();
-
-    const serverData = await fetchServerAnnotations(this.slug);
-    if (serverData !== null) {
-      const mergedAnnotations = mergeAnnotations(this.annotations, serverData);
-      this.annotations = mergedAnnotations;
-      saveLocalAnnotations(this.slug, this.annotations);
-      renderAnnotations(this.container, this.annotations);
-      this.updateUI();
-    }
+    await this.persistence.init();
   }
 
   public getAnnotations(): Annotation[] {
     return [...this.annotations];
   }
 
+  public getPersistenceStatus(): PersistenceStatus {
+    return { ...this.persistenceStatus };
+  }
+
   /**
-   * Adds a new annotation, updating cache and server.
+   * Retries pending operations and refreshes confirmed server annotations.
    */
-  public async addAnnotation(
-    color: AnnotationColor,
-    note?: string
-  ): Promise<Annotation | null> {
+  public async retryPersistence(): Promise<void> {
+    await this.persistence.retry();
+  }
+
+  /**
+   * Tears down underlying persistence listeners and timers.
+   */
+  public destroy(): void {
+    this.persistence.destroy();
+  }
+
+  private _handlePersistenceStateChange(
+    nextAnnotations: Annotation[],
+    nextStatus: PersistenceStatus
+  ): void {
+    const visualAnnotationsChanged =
+      nextAnnotations.length !== this.annotations.length ||
+      nextAnnotations.some((nextItem, index) => {
+        const previousItem = this.annotations[index];
+        return (
+          !previousItem ||
+          previousItem.id !== nextItem.id ||
+          previousItem.text !== nextItem.text ||
+          previousItem.prefix !== nextItem.prefix ||
+          previousItem.suffix !== nextItem.suffix ||
+          previousItem.color !== nextItem.color ||
+          previousItem.note !== nextItem.note
+        );
+      });
+
+    this.annotations = nextAnnotations;
+    this.persistenceStatus = nextStatus;
+
+    if (visualAnnotationsChanged) {
+      renderAnnotations(this.container, this.annotations);
+    }
+    this.updateUI();
+  }
+
+  /**
+   * Adds a new annotation, queuing durably in browser storage before syncing to server.
+   */
+  public async addAnnotation(color: AnnotationColor, note?: string): Promise<Annotation | null> {
     let quote = this.pendingSelection;
     if (!quote) {
       const selection = window.getSelection();
@@ -581,6 +910,7 @@ export class AnnotationManager {
     }
     if (!quote) return null;
 
+    const nowIso = new Date().toISOString();
     const newAnnotation: Annotation = {
       id: generateAnnotationId(),
       text: quote.text,
@@ -588,21 +918,21 @@ export class AnnotationManager {
       suffix: quote.suffix,
       color,
       note: note?.trim() || undefined,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
 
-    this.annotations.push(newAnnotation);
-    saveLocalAnnotations(this.slug, this.annotations);
-    renderAnnotations(this.container, this.annotations);
-    this.updateUI();
+    const enqueueOutcome = this.persistence.enqueueCreate(newAnnotation);
+    if (!enqueueOutcome.ok) {
+      return null;
+    }
 
     this.pendingSelection = null;
     window.getSelection()?.removeAllRanges();
     this.hideToolbar();
 
-    await saveServerAnnotation(this.slug, newAnnotation);
-    return newAnnotation;
+    await this.persistence.flushQueue();
+    return this.annotations.find((item) => item.id === newAnnotation.id) ?? newAnnotation;
   }
 
   /**
@@ -615,50 +945,46 @@ export class AnnotationManager {
     const targetAnnotation = this.annotations.find((a) => a.id === id);
     if (!targetAnnotation) return false;
 
-    if (updates.color) targetAnnotation.color = updates.color;
+    const updatedAnnotation: Annotation = {
+      ...targetAnnotation,
+      color: updates.color ?? targetAnnotation.color,
+      updatedAt: new Date().toISOString(),
+    };
     if (updates.note !== undefined) {
-      targetAnnotation.note = updates.note.trim() ? updates.note.trim() : undefined;
-    }
-    targetAnnotation.updatedAt = new Date().toISOString();
-
-    saveLocalAnnotations(this.slug, this.annotations);
-
-    const marks = this.container.querySelectorAll(
-      `mark.annotation-highlight[data-annotation-id="${id}"]`
-    );
-    marks.forEach((mark) => {
-      mark.setAttribute('data-color', targetAnnotation.color);
-      mark.setAttribute('data-has-note', targetAnnotation.note ? 'true' : 'false');
-      if (targetAnnotation.note) {
-        mark.setAttribute('title', targetAnnotation.note);
+      const trimmedNote = updates.note.trim();
+      if (trimmedNote) {
+        updatedAnnotation.note = trimmedNote;
       } else {
-        mark.removeAttribute('title');
+        delete updatedAnnotation.note;
       }
-    });
+    }
 
-    this.updateUI();
+    const enqueueOutcome = this.persistence.enqueueUpdate(updatedAnnotation);
+    if (!enqueueOutcome.ok) {
+      return false;
+    }
+
     this.hideToolbar();
-
-    await saveServerAnnotation(this.slug, targetAnnotation);
+    await this.persistence.flushQueue();
     return true;
   }
 
   /**
-   * Deletes an annotation from local and server storage.
+   * Deletes an annotation from durable browser queue and server storage.
    */
   public async deleteAnnotation(id: string): Promise<boolean> {
-    this.annotations = this.annotations.filter((a) => a.id !== id);
-    saveLocalAnnotations(this.slug, this.annotations);
-    removeAnnotationMark(this.container, id);
-    this.updateUI();
-    this.hideToolbar();
+    const enqueueOutcome = this.persistence.enqueueDelete(id);
+    if (!enqueueOutcome.ok) {
+      return false;
+    }
 
-    await deleteServerAnnotation(this.slug, id);
+    this.hideToolbar();
+    await this.persistence.flushQueue();
     return true;
   }
 
   /**
-   * Updates header count badges and drawer list cards.
+   * Updates header count badges, drawer list cards, and persistence status bar.
    */
   public updateUI(): void {
     const count = this.annotations.length;
@@ -692,6 +1018,8 @@ export class AnnotationManager {
     if (drawerCountElement) {
       drawerCountElement.textContent = String(count);
     }
+
+    this._updatePersistenceStatusUI();
 
     const emptyState = document.getElementById('annotations-empty-state');
     const listElement = document.getElementById('annotations-list');
@@ -732,12 +1060,61 @@ export class AnnotationManager {
             const target = e.target as HTMLElement;
             if (target.closest('[data-action="delete"]')) {
               e.stopPropagation();
-              this.deleteAnnotation(id);
+              void this.deleteAnnotation(id);
               return;
             }
             this.jumpToHighlight(id);
           });
         });
+      }
+    }
+  }
+
+  private _updatePersistenceStatusUI(): void {
+    const statusBarElement = document.getElementById('annotations-sync-status');
+    const statusMessageElement = document.getElementById('annotations-sync-message');
+    const retryButtonElement = document.getElementById('annotations-sync-retry') as
+      (HTMLElement & { disabled?: boolean; hidden?: boolean }) | null;
+
+    if (!statusBarElement || !statusMessageElement || !retryButtonElement) {
+      return;
+    }
+
+    const isVisible = this.persistenceStatus.kind !== 'confirmed';
+    const retryHadFocus = document.activeElement === retryButtonElement;
+
+    statusBarElement.setAttribute('data-status', this.persistenceStatus.kind);
+    if ('hidden' in statusBarElement) {
+      (statusBarElement as HTMLElement & { hidden?: boolean }).hidden = !isVisible;
+    }
+    if (isVisible) {
+      statusBarElement.removeAttribute('hidden');
+    } else {
+      statusBarElement.setAttribute('hidden', '');
+    }
+
+    statusMessageElement.textContent = isVisible ? this.persistenceStatus.message : '';
+
+    const showRetry = isVisible && this.persistenceStatus.canRetry;
+    const disableRetry = this.persistenceStatus.kind === 'pending';
+
+    if ('hidden' in retryButtonElement) {
+      retryButtonElement.hidden = !showRetry;
+    }
+    if (showRetry) {
+      retryButtonElement.removeAttribute('hidden');
+    } else {
+      retryButtonElement.setAttribute('hidden', '');
+    }
+    retryButtonElement.disabled = disableRetry;
+    retryButtonElement.setAttribute('aria-disabled', String(disableRetry));
+
+    if (retryHadFocus && (!showRetry || disableRetry)) {
+      const fallbackFocusElement =
+        document.getElementById('annotations-drawer-close') ||
+        document.getElementById('annotations-drawer');
+      if (fallbackFocusElement && typeof fallbackFocusElement.focus === 'function') {
+        fallbackFocusElement.focus();
       }
     }
   }
@@ -845,6 +1222,7 @@ export class AnnotationManager {
     const headerToggleButton = document.getElementById('post-notes-toggle');
     const floatingToggleButton = document.getElementById('floating-notes-toggle');
     const drawerCloseButton = document.getElementById('annotations-drawer-close');
+    const retrySyncButton = document.getElementById('annotations-sync-retry');
     const backdrop = document.getElementById('annotations-backdrop');
     const exportButton = document.getElementById('drawer-export-btn');
 
@@ -863,6 +1241,12 @@ export class AnnotationManager {
     if (drawerCloseButton) {
       drawerCloseButton.addEventListener('click', () => {
         this.closeDrawer();
+      });
+    }
+
+    if (retrySyncButton) {
+      retrySyncButton.addEventListener('click', () => {
+        void this.retryPersistence();
       });
     }
 
@@ -912,7 +1296,9 @@ export class AnnotationManager {
       this.positionToolbar(rect);
 
       if (deleteButton) deleteButton.style.display = 'none';
-      toolbar?.querySelectorAll('.annotation-color-btn').forEach((colorButton) => colorButton.classList.remove('active'));
+      toolbar
+        ?.querySelectorAll('.annotation-color-btn')
+        .forEach((colorButton) => colorButton.classList.remove('active'));
     };
 
     this.container.addEventListener('mouseup', handleSelection);

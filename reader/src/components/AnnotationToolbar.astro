@@ -1,5 +1,6 @@
 ---
-import { ANNOTATION_COLORS } from "../utils/colors";
+import { ANNOTATION_COLORS } from '../utils/colors';
+import { ANNOTATION_LIMITS } from '../utils/annotation-limits';
 
 const colorKeys = Object.keys(ANNOTATION_COLORS) as (keyof typeof ANNOTATION_COLORS)[];
 ---
@@ -50,8 +51,8 @@ const colorKeys = Object.keys(ANNOTATION_COLORS) as (keyof typeof ANNOTATION_COL
       id="toolbar-note-input"
       placeholder="Add a personal note..."
       rows="2"
-      aria-label="Annotation note"
-    ></textarea>
+      maxlength={ANNOTATION_LIMITS.note}
+      aria-label="Annotation note"></textarea>
     <div class="annotation-note-actions">
       <button type="button" class="annotation-btn-secondary" id="toolbar-note-cancel">
         Cancel
