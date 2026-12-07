@@ -70,6 +70,9 @@ export interface PersistenceControllerOptions<TItem> {
   getItemId: (item: TItem) => string;
   validateItem: (raw: unknown) => TItem | null;
   validateMutationItem?: (item: TItem) => string | null;
+  withItemId?: (item: TItem, id: string) => TItem;
+  findCanonicalItem?: (operationItem: TItem, confirmedItems: readonly TItem[]) => TItem | undefined;
+  onItemIdReconciled?: (previousId: string, canonicalId: string) => void;
   api: PersistenceApiAdapter<TItem>;
   storage?: PersistenceStorageAdapter | null;
   eventTarget?: PersistenceEventTarget | null;
@@ -80,6 +83,220 @@ export interface PersistenceControllerOptions<TItem> {
   generateOpId?: () => string;
   now?: () => string;
   onStateChange?: (items: TItem[], status: PersistenceStatus) => void;
+}
+
+export interface JsonPersistenceApiAdapterOptions<TItem> {
+  endpoint: string;
+  itemField: string;
+  listField: string;
+  validateItem: (raw: unknown) => TItem | null;
+  missingItemMessage?: string;
+}
+
+async function _safeReadJsonResponse(response: Response): Promise<unknown> {
+  if (typeof response.json !== 'function') {
+    return null;
+  }
+  try {
+    return (await response.json()) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+function _isJsonResponse(response: Response): boolean {
+  const contentType = response.headers?.get?.('content-type');
+  if (!contentType) return true;
+  return contentType.toLowerCase().includes('json');
+}
+
+function _extractErrorMessage(payload: unknown, fallbackStatus?: number): string {
+  if (_isPlainObject(payload) && typeof payload.error === 'string' && payload.error.trim()) {
+    return payload.error;
+  }
+  return fallbackStatus ? `HTTP ${fallbackStatus}` : 'Request failed';
+}
+
+function _normalizeSnapshotList<TItem>(
+  rawList: unknown,
+  validateItem: (raw: unknown) => TItem | null
+): TItem[] | undefined {
+  if (!Array.isArray(rawList)) return undefined;
+  const validatedItems: TItem[] = [];
+  for (const entry of rawList) {
+    const validItem = validateItem(entry);
+    if (validItem) {
+      validatedItems.push(validItem);
+    }
+  }
+  return validatedItems;
+}
+
+function _classifyMutationErrorResponse<TItem>(
+  response: Response,
+  payload: unknown,
+  listField: string,
+  validateItem: (raw: unknown) => TItem | null,
+  includeObsoleteAnd413: boolean
+): ApiMutationResult<TItem> {
+  const payloadRecord = _isPlainObject(payload) ? payload : null;
+
+  if (includeObsoleteAnd413 && response.status === 404 && payloadRecord?.obsolete === true) {
+    return {
+      status: 'obsolete',
+      snapshot: _normalizeSnapshotList(payloadRecord[listField], validateItem),
+      message: _extractErrorMessage(payloadRecord, response.status),
+    };
+  }
+
+  if (response.status === 404 || response.status === 405 || response.status === 501) {
+    return { status: 'unavailable' };
+  }
+
+  if (
+    response.status === 400 ||
+    response.status === 422 ||
+    (includeObsoleteAnd413 && response.status === 413)
+  ) {
+    return {
+      status: 'validation-error',
+      message: _extractErrorMessage(payload, response.status),
+    };
+  }
+
+  return {
+    status: 'transient-error',
+    message: _extractErrorMessage(payload, response.status),
+  };
+}
+
+/**
+ * Builds a PersistenceApiAdapter for scoped JSON REST endpoints supporting GET, POST, and DELETE.
+ */
+export function createJsonPersistenceApiAdapter<TItem extends { createdAt?: string; updatedAt?: string }>(
+  options: JsonPersistenceApiAdapterOptions<TItem>
+): PersistenceApiAdapter<TItem> {
+  const { endpoint, itemField, listField, validateItem } = options;
+  const missingItemMessage = options.missingItemMessage ?? 'Missing item payload';
+
+  return {
+    async fetchSnapshot(slug: string): Promise<ApiFetchResult<TItem>> {
+      try {
+        const response = await fetch(`${endpoint}?slug=${encodeURIComponent(slug)}`);
+        if (!response.ok) {
+          if (response.status === 404 || response.status === 405 || response.status === 501) {
+            return { status: 'unavailable' };
+          }
+          const errorPayload = await _safeReadJsonResponse(response);
+          return {
+            status: 'error',
+            message: _extractErrorMessage(errorPayload, response.status),
+          };
+        }
+
+        if (!_isJsonResponse(response)) {
+          return { status: 'unavailable' };
+        }
+
+        const parsedPayload = await _safeReadJsonResponse(response);
+        if (!Array.isArray(parsedPayload)) {
+          return { status: 'unavailable' };
+        }
+
+        return {
+          status: 'ok',
+          items: _normalizeSnapshotList(parsedPayload, validateItem) ?? [],
+        };
+      } catch (networkError) {
+        return {
+          status: 'error',
+          message: networkError instanceof Error ? networkError.message : 'Network error',
+        };
+      }
+    },
+
+    async sendOperation(
+      slug: string,
+      operation: PendingOperation<TItem>
+    ): Promise<ApiMutationResult<TItem>> {
+      if (operation.type === 'delete') {
+        try {
+          const response = await fetch(
+            `${endpoint}?slug=${encodeURIComponent(slug)}&id=${encodeURIComponent(operation.itemId)}`,
+            { method: 'DELETE' }
+          );
+          if (response.ok && !_isJsonResponse(response)) {
+            return { status: 'unavailable' };
+          }
+          const payload = _isJsonResponse(response) ? await _safeReadJsonResponse(response) : null;
+
+          if (response.ok) {
+            const payloadRecord = _isPlainObject(payload) ? payload : null;
+            return {
+              status: 'ok',
+              snapshot: payloadRecord
+                ? _normalizeSnapshotList(payloadRecord[listField], validateItem)
+                : undefined,
+            };
+          }
+
+          return _classifyMutationErrorResponse(response, payload, listField, validateItem, false);
+        } catch (networkError) {
+          return {
+            status: 'transient-error',
+            message: networkError instanceof Error ? networkError.message : 'Network error',
+          };
+        }
+      }
+
+      if (!operation.item) {
+        return { status: 'validation-error', message: missingItemMessage };
+      }
+
+      const { createdAt, updatedAt, ...itemBase } = operation.item;
+      const serializedItem = {
+        ...itemBase,
+        ...(createdAt?.trim() ? { createdAt } : {}),
+        ...(updatedAt?.trim() ? { updatedAt } : {}),
+      };
+
+      try {
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            slug,
+            [itemField]: serializedItem,
+            operation: operation.type,
+          }),
+        });
+
+        if (response.ok && !_isJsonResponse(response)) {
+          return { status: 'unavailable' };
+        }
+
+        const payload = _isJsonResponse(response) ? await _safeReadJsonResponse(response) : null;
+        const payloadRecord = _isPlainObject(payload) ? payload : null;
+
+        if (response.ok) {
+          return {
+            status: 'ok',
+            item: payloadRecord ? (validateItem(payloadRecord[itemField]) ?? undefined) : undefined,
+            snapshot: payloadRecord
+              ? _normalizeSnapshotList(payloadRecord[listField], validateItem)
+              : undefined,
+          };
+        }
+
+        return _classifyMutationErrorResponse(response, payload, listField, validateItem, true);
+      } catch (networkError) {
+        return {
+          status: 'transient-error',
+          message: networkError instanceof Error ? networkError.message : 'Network error',
+        };
+      }
+    },
+  };
 }
 
 export type EnqueueOutcome<TItem> =
@@ -201,6 +418,12 @@ export class PersistenceController<TItem> {
   private readonly getItemId: (item: TItem) => string;
   private readonly validateItem: (raw: unknown) => TItem | null;
   private readonly validateMutationItem?: (item: TItem) => string | null;
+  private readonly withItemId?: (item: TItem, id: string) => TItem;
+  private readonly findCanonicalItem?: (
+    operationItem: TItem,
+    confirmedItems: readonly TItem[]
+  ) => TItem | undefined;
+  private readonly onItemIdReconciled?: (previousId: string, canonicalId: string) => void;
   private readonly api: PersistenceApiAdapter<TItem>;
   private readonly storage: PersistenceStorageAdapter | null;
   private readonly eventTarget: PersistenceEventTarget | null;
@@ -241,6 +464,9 @@ export class PersistenceController<TItem> {
     this.getItemId = options.getItemId;
     this.validateItem = options.validateItem;
     this.validateMutationItem = options.validateMutationItem;
+    this.withItemId = options.withItemId;
+    this.findCanonicalItem = options.findCanonicalItem;
+    this.onItemIdReconciled = options.onItemIdReconciled;
     this.api = options.api;
     this.lockManager =
       options.lockManager !== undefined
@@ -462,7 +688,35 @@ export class PersistenceController<TItem> {
             return;
           }
 
-          const remainingOperations = this._removeOperationFromStorage(currentOperation.opId);
+          let remappedId: { previousId: string; canonicalId: string } | undefined;
+          const remainingOperations = this._updatePendingInStorage((latestQueue) => {
+            const withoutAcknowledged = latestQueue.filter(
+              (operation) => operation.opId !== currentOperation.opId
+            );
+            if (!this.withItemId || currentOperation.type !== 'create') {
+              return withoutAcknowledged;
+            }
+            const canonicalItem =
+              mutationResult.item ??
+              (currentOperation.item && this.findCanonicalItem
+                ? this.findCanonicalItem(currentOperation.item, updatedConfirmed)
+                : undefined);
+            const canonicalId = canonicalItem ? this.getItemId(canonicalItem) : undefined;
+            if (!canonicalId || canonicalId === currentOperation.itemId) {
+              return withoutAcknowledged;
+            }
+            remappedId = { previousId: currentOperation.itemId, canonicalId };
+            const withItemId = this.withItemId;
+            return withoutAcknowledged.map((pendingOp) =>
+              pendingOp.itemId === currentOperation.itemId
+                ? {
+                    ...pendingOp,
+                    itemId: canonicalId,
+                    ...(pendingOp.item ? { item: withItemId(pendingOp.item, canonicalId) } : {}),
+                  }
+                : pendingOp
+            );
+          });
           if (remainingOperations === null) {
             stoppedOnStorageOrLockError = true;
             this.flushRequestedWhileActive = false;
@@ -471,6 +725,9 @@ export class PersistenceController<TItem> {
 
           this.confirmedItems = updatedConfirmed;
           this.pendingOperations = remainingOperations;
+          if (remappedId && remappedId.previousId !== remappedId.canonicalId) {
+            this.onItemIdReconciled?.(remappedId.previousId, remappedId.canonicalId);
+          }
           const nextStatus: PersistenceStatus =
             remainingOperations.length > 0
               ? this._buildPendingStatus(remainingOperations.length)
@@ -601,7 +858,7 @@ export class PersistenceController<TItem> {
         {
           kind: 'sync-error',
           pendingCount: this.pendingOperations.length,
-          message: 'Could not coordinate annotation sync across tabs.',
+          message: 'Could not coordinate sync across tabs.',
           canRetry: true,
           lastError: errorMessage,
         },

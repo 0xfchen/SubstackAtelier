@@ -11,6 +11,7 @@ import {
   findTextMatch,
   buildTextMap,
   wrapTextRange,
+  wrapVocabularyRange,
   clearAnnotations,
   renderAnnotations,
   removeAnnotationMark,
@@ -19,12 +20,19 @@ import {
   extractSelectionQuote,
   AnnotationManager,
   createAnnotationApiAdapter,
+  findVocabularyMatch,
+  clearVocabularyMarks,
+  removeVocabularyMark,
+  renderVocabularyMarks,
+  renderProseMarks,
   type Annotation,
+  type PersistenceStatus,
   type TextNodeMapping,
   STORAGE_KEY,
   PENDING_STORAGE_KEY,
 } from '../annotations';
 import { ANNOTATION_LIMITS } from '../../utils/annotation-limits';
+import { VOCABULARY_PENDING_STORAGE_KEY, type VocabularyItem } from '../dictionary';
 
 // ============================================================================
 // Lightweight DOM Mock for Node / Vitest
@@ -114,6 +122,7 @@ class MockElement extends MockNode {
   attributes = new Map<string, string>();
   dataset: Record<string, string> = {};
   childNodes: MockNode[] = [];
+  innerHTML = '';
   textContent = '';
   classList = {
     classes: new Set<string>(),
@@ -161,6 +170,67 @@ class MockElement extends MockNode {
 
   getAttribute(name: string): string | null {
     return this.attributes.get(name) ?? null;
+  }
+
+  hasAttribute(name: string): boolean {
+    return this.attributes.has(name);
+  }
+
+  getBoundingClientRect() {
+    return { top: 40, left: 60, bottom: 60, right: 140, width: 80, height: 20 };
+  }
+
+  dispatchEvent(eventType: string, payload: Record<string, unknown> = {}) {
+    for (const listener of this.listeners.get(eventType) ?? []) {
+      listener(payload);
+    }
+  }
+
+  closest(selector: string): MockElement | null {
+    if (this.matchesSelector(selector)) {
+      return this;
+    }
+    let cursor = this.parentElement;
+    while (cursor) {
+      if (cursor.matchesSelector(selector)) {
+        return cursor;
+      }
+      cursor = cursor.parentElement;
+    }
+    return null;
+  }
+
+  matchesSelector(selector: string): boolean {
+    if (selector === 'mark.annotation-highlight') {
+      return this.tagName === 'MARK' && this.classList.contains('annotation-highlight');
+    }
+    if (selector === 'mark.vocabulary-word') {
+      return this.tagName === 'MARK' && this.classList.contains('vocabulary-word');
+    }
+    if (selector === '.vocabulary-circle-svg') {
+      return this.classList.contains('vocabulary-circle-svg');
+    }
+    if (selector === '.annotation-card') {
+      return this.classList.contains('annotation-card');
+    }
+    if (selector === '.vocabulary-card') {
+      return this.classList.contains('vocabulary-card');
+    }
+    if (selector === 'a[href]') {
+      return this.tagName === 'A' && this.hasAttribute('href');
+    }
+    if (selector.startsWith('[data-action=')) {
+      const actionValue = selector.match(/data-action="([^"]+)"/)?.[1];
+      const vocabIdValue = selector.match(/data-vocab-id="([^"]+)"/)?.[1];
+      if (vocabIdValue !== undefined) {
+        return (
+          this.getAttribute('data-action') === actionValue &&
+          this.getAttribute('data-vocab-id') === vocabIdValue
+        );
+      }
+      return this.getAttribute('data-action') === actionValue;
+    }
+    return false;
   }
 
   setAttribute(name: string, value: string) {
@@ -229,10 +299,8 @@ class MockElement extends MockNode {
       for (const child of currentElement.childNodes) {
         if (child.nodeType === MockNode.ELEMENT_NODE) {
           const elem = child as MockElement;
-          if (selector === 'mark.annotation-highlight') {
-            if (elem.tagName === 'MARK' && elem.classList.contains('annotation-highlight')) {
-              results.push(elem);
-            }
+          if (elem.matchesSelector(selector)) {
+            results.push(elem);
           } else if (selector.startsWith('mark.annotation-highlight[data-annotation-id=')) {
             const id = selector.match(/data-annotation-id="([^"]+)"/)?.[1];
             if (
@@ -242,8 +310,13 @@ class MockElement extends MockNode {
             ) {
               results.push(elem);
             }
-          } else if (selector === '.annotation-card') {
-            if (elem.classList.contains('annotation-card')) {
+          } else if (selector.startsWith('mark.vocabulary-word[data-vocab-id=')) {
+            const id = selector.match(/data-vocab-id="([^"]+)"/)?.[1];
+            if (
+              elem.tagName === 'MARK' &&
+              elem.classList.contains('vocabulary-word') &&
+              elem.getAttribute('data-vocab-id') === id
+            ) {
               results.push(elem);
             }
           }
@@ -843,14 +916,27 @@ describe('annotations module', () => {
       };
       const container = new MockElement('div');
       container.appendChild(new MockText(annotation.text));
-      (global as any).fetch.mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: { get: () => 'application/json' },
-        json: async () => [annotation],
+      (global as any).fetch.mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/vocabulary')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [],
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => [annotation],
+        };
       });
       const manager = new AnnotationManager('author/oversized-edit', container as any);
       await manager.init();
+      const postCallsBeforeReject = ((global as any).fetch as ReturnType<typeof vi.fn>).mock.calls.filter(
+        (args: unknown[]) => args[0] === '/api/annotations'
+      ).length;
       expect(
         await manager.updateAnnotation(annotation.id, {
           note: 'x'.repeat(ANNOTATION_LIMITS.note + 1),
@@ -858,7 +944,10 @@ describe('annotations module', () => {
       ).toBe(false);
       expect(manager.getAnnotations()[0].note).toBe('original note');
       expect(mockStorage.get(PENDING_STORAGE_KEY)).toBeUndefined();
-      expect((global as any).fetch).toHaveBeenCalledTimes(1);
+      const postCallsAfterReject = ((global as any).fetch as ReturnType<typeof vi.fn>).mock.calls.filter(
+        (args: unknown[]) => args[0] === '/api/annotations'
+      ).length;
+      expect(postCallsAfterReject).toBe(postCallsBeforeReject);
       manager.destroy();
     });
 
@@ -1080,25 +1169,36 @@ describe('annotations module', () => {
         updatedAt: '2026-11-24T10:00:00Z',
       };
 
-      (global as any).fetch
-        .mockResolvedValueOnce({
+      (global as any).fetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.startsWith('/api/vocabulary')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [],
+          };
+        }
+        if (init?.method === 'POST') {
+          return {
+            ok: false,
+            status: 404,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              ok: false,
+              obsolete: true,
+              code: 'OBSOLETE_UPDATE',
+              error: 'Annotation not found',
+              annotations: [],
+            }),
+          };
+        }
+        return {
           ok: true,
           status: 200,
           headers: { get: () => 'application/json' },
           json: async () => [existingAnnotation],
-        })
-        .mockResolvedValueOnce({
-          ok: false,
-          status: 404,
-          headers: { get: () => 'application/json' },
-          json: async () => ({
-            ok: false,
-            obsolete: true,
-            code: 'OBSOLETE_UPDATE',
-            error: 'Annotation not found',
-            annotations: [],
-          }),
-        });
+        };
+      });
 
       const manager = new AnnotationManager('author/post-obsolete', container as any);
       await manager.init();
@@ -1144,18 +1244,11 @@ describe('annotations module', () => {
         },
       ]);
 
-      const staticFetchMock = vi
-        .fn()
-        .mockResolvedValueOnce({
-          ok: true,
-          status: 200,
-          headers: { get: () => 'text/html; charset=utf-8' },
-        })
-        .mockResolvedValueOnce({
-          ok: true,
-          status: 200,
-          headers: { get: () => 'text/html; charset=utf-8' },
-        });
+      const staticFetchMock = vi.fn().mockImplementation(async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/html; charset=utf-8' },
+      }));
       (globalThis as unknown as { fetch: typeof fetch }).fetch =
         staticFetchMock as unknown as typeof fetch;
 
@@ -1326,4 +1419,1487 @@ describe('annotations module', () => {
       (global as any).document.getElementById = originalGetElementById;
     });
   });
+
+  // --------------------------------------------------------------------------
+  // 12. Coordinated Vocabulary Rendering, Gestures, Popover & Tabs
+  // --------------------------------------------------------------------------
+  describe('dictionary popover, coordinated marks, shared gestures, and drawer tabs', () => {
+    function makeVocabItem(overrides: Partial<VocabularyItem> = {}): VocabularyItem {
+      return {
+        id: 'voc_test_1',
+        word: 'epistemic',
+        surfaceText: 'epistemic',
+        phonetic: '/ˌɛpɪˈstɛmɪk/',
+        meanings: [
+          {
+            partOfSpeech: 'adjective',
+            definitions: [{ definition: 'Relating to knowledge.' }],
+          },
+        ],
+        contextSentence: 'This creates an epistemic bottleneck.',
+        contextMatchStart: 16,
+        contextMatchEnd: 25,
+        prefix: 'This creates an ',
+        suffix: ' bottleneck.',
+        createdAt: '2026-11-26T20:00:00Z',
+        updatedAt: '2026-11-26T20:00:00Z',
+        ...overrides,
+      };
+    }
+
+    function collectRenderedText(node: MockNode): string {
+      if (node.nodeType === MockNode.TEXT_NODE) {
+        return node.nodeValue ?? '';
+      }
+      const elem = node as MockElement;
+      if (elem.classList.contains('vocabulary-circle-svg')) {
+        return '';
+      }
+      return elem.childNodes.map((child) => collectRenderedText(child)).join('');
+    }
+
+    it('renders overlapping, split-inline, and repeated vocabulary + annotation marks without duplicating SVGs', () => {
+      const container = new MockElement('div');
+      const em = new FakeInline('em', 'epi');
+      const strong = new FakeInline('strong', 'stemic');
+      container.appendChild(new MockText('An '));
+      container.appendChild(em);
+      container.appendChild(strong);
+      container.appendChild(new MockText(' bottleneck inside an important passage.'));
+
+      const annotation: Annotation = {
+        id: 'ann_overlap',
+        text: 'An epistemic bottleneck',
+        prefix: '',
+        suffix: ' inside',
+        color: 'yellow',
+        createdAt: '2026-11-26T20:00:00Z',
+        updatedAt: '2026-11-26T20:00:00Z',
+      };
+      const vocab = makeVocabItem({
+        id: 'voc_split',
+        prefix: 'An ',
+        suffix: ' bottleneck inside',
+      });
+
+      const anchoredIds = renderProseMarks(
+        container as unknown as HTMLElement,
+        [annotation],
+        [vocab]
+      );
+      expect(anchoredIds.has('voc_split')).toBe(true);
+      expect(buildTextMap(container as unknown as HTMLElement).fullText).toBe(
+        'An epistemic bottleneck inside an important passage.'
+      );
+      expect(collectRenderedText(container)).toBe(
+        'An epistemic bottleneck inside an important passage.'
+      );
+      expect(container.querySelectorAll('mark.vocabulary-word')).toHaveLength(2);
+      expect(container.querySelectorAll('.vocabulary-circle-svg')).toHaveLength(2);
+
+      // Repeated coordinated render stays idempotent
+      renderProseMarks(container as unknown as HTMLElement, [annotation], [vocab]);
+      expect(container.querySelectorAll('.vocabulary-circle-svg')).toHaveLength(2);
+
+      // Removing vocabulary preserves highlight & inline formatting; removing highlight preserves text
+      removeVocabularyMark(container as unknown as HTMLElement, 'voc_split');
+      expect(container.querySelectorAll('mark.vocabulary-word')).toHaveLength(0);
+      expect(container.querySelectorAll('.vocabulary-circle-svg')).toHaveLength(0);
+      expect(container.querySelectorAll('mark.annotation-highlight').length).toBeGreaterThan(0);
+
+      // Render vocab first, then both via renderProseMarks; SVG stays excluded from flat text map
+      renderVocabularyMarks(container as unknown as HTMLElement, [vocab]);
+      expect(buildTextMap(container as unknown as HTMLElement).fullText).toBe(
+        'An epistemic bottleneck inside an important passage.'
+      );
+      clearVocabularyMarks(container as unknown as HTMLElement);
+      expect(container.querySelectorAll('.vocabulary-circle-svg')).toHaveLength(0);
+
+      // Confidence check refuses to attach unmatched word to an unrelated occurrence
+      expect(
+        findVocabularyMatch(
+          'An unrelated occurrence of epistemic is here.',
+          'epistemic',
+          'Completely different context ',
+          ' that disappeared.'
+        )
+      ).toBeNull();
+    });
+
+    it('routes double-clicks inside highlights, triple-clicks, drags, right-clicks, and saved marks cleanly', async () => {
+      const container = new MockElement('div');
+      const p = new MockElement('p');
+      const sentenceNode = new MockText('Consider epistemic humility in complex engineering systems.');
+      p.appendChild(sentenceNode);
+      container.appendChild(p);
+
+      const toolbar = new MockElement('div');
+      const popover = new MockElement('div');
+      popover.setAttribute('hidden', '');
+      const wordHeading = new MockElement('h2');
+      const popoverBody = new MockElement('div');
+      const saveButton = new MockElement('button');
+      const savedBadge = new MockElement('span');
+      savedBadge.setAttribute('hidden', '');
+      const removeButton = new MockElement('button');
+      removeButton.setAttribute('hidden', '');
+      const backButton = new MockElement('button');
+      const audioButton = new MockElement('button');
+
+      const originalGetElementById = (global as any).document.getElementById;
+      (global as any).document.getElementById = (id: string) => {
+        if (id === 'annotation-toolbar') return toolbar;
+        if (id === 'dictionary-popover') return popover;
+        if (id === 'dictionary-word') return wordHeading;
+        if (id === 'dictionary-body') return popoverBody;
+        if (id === 'dictionary-save-word-btn') return saveButton;
+        if (id === 'dictionary-saved-badge') return savedBadge;
+        if (id === 'dictionary-remove-word-btn') return removeButton;
+        if (id === 'dictionary-back-btn') return backButton;
+        if (id === 'dictionary-audio-btn') return audioButton;
+        return null;
+      };
+
+      const fetchMock = (global as any).fetch as ReturnType<typeof vi.fn>;
+      fetchMock.mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/annotations')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [
+              {
+                id: 'ann_existing',
+                text: 'Consider epistemic humility',
+                prefix: '',
+                suffix: ' in complex',
+                color: 'yellow',
+                createdAt: '2026-11-26T10:00:00Z',
+                updatedAt: '2026-11-26T10:00:00Z',
+              },
+            ],
+          };
+        }
+        if (url.startsWith('/api/vocabulary')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [],
+          };
+        }
+        if (url.includes('api.dictionaryapi.dev')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [
+              {
+                word: 'epistemic',
+                phonetic: '/ˌɛpɪˈstɛmɪk/',
+                meanings: [
+                  {
+                    partOfSpeech: 'adjective',
+                    definitions: [
+                      { definition: 'Relating to knowledge.' },
+                      { definition: 'Relating to validation.' },
+                    ],
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        return { ok: false, status: 404 };
+      });
+
+      try {
+        const manager = new AnnotationManager('author/post-routing', container as any);
+        await manager.init();
+
+        const highlightMark = container.querySelector('mark.annotation-highlight')!;
+        expect(highlightMark).not.toBeNull();
+
+        // 1. Open highlight toolbar first via single click on highlight mark
+        (global as any).window.getSelection = () => ({ isCollapsed: true, rangeCount: 0 });
+        container.dispatchEvent('click', { button: 0, target: highlightMark });
+        expect(toolbar.classList.contains('visible')).toBe(true);
+
+        // 2. Right-button pointer does not open popover or toolbar
+        const insideTextNode = highlightMark.childNodes[0] as MockText;
+        (global as any).window.getSelection = () => ({
+          isCollapsed: false,
+          rangeCount: 1,
+          getRangeAt: () => ({
+            commonAncestorContainer: highlightMark,
+            startContainer: insideTextNode,
+            startOffset: 9,
+            endContainer: insideTextNode,
+            endOffset: 18,
+            toString: () => 'epistemic',
+            getBoundingClientRect: () => ({ top: 10, left: 10, bottom: 30, right: 80, width: 70, height: 20 }),
+          }),
+          removeAllRanges: vi.fn(),
+        });
+        container.dispatchEvent('mousedown', { button: 2, clientX: 20, clientY: 20, detail: 2 });
+        container.dispatchEvent('mouseup', { button: 2, clientX: 20, clientY: 20, detail: 2 });
+        expect(popover.hasAttribute('hidden')).toBe(true);
+
+        // 3. Left double-click INSIDE existing highlight while toolbar is open routes to dictionary
+        container.dispatchEvent('mousedown', { button: 0, clientX: 20, clientY: 20, detail: 2 });
+        container.dispatchEvent('mouseup', { button: 0, clientX: 20, clientY: 20, detail: 2 });
+        expect(toolbar.classList.contains('visible')).toBe(false);
+        expect(popover.hasAttribute('hidden')).toBe(false);
+
+        await vi.waitFor(() => {
+          expect(wordHeading.textContent).toBe('epistemic');
+          expect((saveButton as unknown as { disabled?: boolean }).disabled).toBe(false);
+        });
+
+        // Suppressed click immediately after double-click must not reopen highlight toolbar
+        container.dispatchEvent('click', { button: 0, target: highlightMark });
+        expect(toolbar.classList.contains('visible')).toBe(false);
+
+        // 4. Triple-click expands selection, cancels dictionary session, and opens highlight toolbar
+        container.dispatchEvent('mousedown', { button: 0, clientX: 20, clientY: 20, detail: 3 });
+        container.dispatchEvent('mouseup', { button: 0, clientX: 20, clientY: 20, detail: 3 });
+        expect(popover.hasAttribute('hidden')).toBe(true);
+        expect(toolbar.classList.contains('visible')).toBe(true);
+
+        // 5. Reopen dictionary via double-click and save word; verify ink circle inside highlight
+        container.dispatchEvent('mousedown', { button: 0, clientX: 20, clientY: 20, detail: 2 });
+        container.dispatchEvent('mouseup', { button: 0, clientX: 20, clientY: 20, detail: 2 });
+        await vi.waitFor(() => {
+          expect((saveButton as unknown as { disabled?: boolean }).disabled).toBe(false);
+        });
+        fetchMock.mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          json: async () => ({
+            ok: true,
+            item: makeVocabItem({ id: 'voc_saved_in_hl', prefix: 'Consider ', suffix: ' humility in' }),
+            items: [
+              makeVocabItem({ id: 'voc_saved_in_hl', prefix: 'Consider ', suffix: ' humility in' }),
+            ],
+          }),
+        });
+        await manager.saveCurrentDictionaryWord();
+        expect(container.querySelectorAll('mark.vocabulary-word').length).toBe(1);
+
+        // 6. Drag starting on circled word routes to highlight toolbar, not circled-word popover
+        const vocabMark = container.querySelector('mark.vocabulary-word')!;
+        const vocabTextNode = vocabMark.childNodes[0] as MockText;
+        (global as any).window.getSelection = () => ({
+          isCollapsed: false,
+          rangeCount: 1,
+          getRangeAt: () => ({
+            commonAncestorContainer: vocabMark,
+            startContainer: vocabTextNode,
+            startOffset: 0,
+            endContainer: vocabTextNode,
+            endOffset: 'epistemic'.length,
+            toString: () => 'epistemic',
+            getBoundingClientRect: () => ({ top: 10, left: 10, bottom: 30, right: 80, width: 70, height: 20 }),
+          }),
+          removeAllRanges: vi.fn(),
+        });
+        container.dispatchEvent('mousedown', { button: 0, clientX: 10, clientY: 10, detail: 1 });
+        container.dispatchEvent('mousemove', { clientX: 90, clientY: 10 });
+        container.dispatchEvent('mouseup', { button: 0, clientX: 90, clientY: 10, detail: 1 });
+        expect(toolbar.classList.contains('visible')).toBe(true);
+        expect(popover.hasAttribute('hidden')).toBe(true);
+
+        // 7. Single-clicking circled word inside highlight opens saved dictionary view cleanly
+        (global as any).window.getSelection = () => ({ isCollapsed: true, rangeCount: 0 });
+        container.dispatchEvent('mousedown', { button: 0, clientX: 15, clientY: 15, detail: 1 });
+        container.dispatchEvent('mouseup', { button: 0, clientX: 15, clientY: 15, detail: 1 });
+        container.dispatchEvent('click', { button: 0, target: vocabMark });
+        expect(popover.hasAttribute('hidden')).toBe(false);
+        expect(saveButton.hasAttribute('hidden')).toBe(true);
+        expect(savedBadge.hasAttribute('hidden')).toBe(false);
+        expect(removeButton.hasAttribute('hidden')).toBe(false);
+        expect(toolbar.classList.contains('visible')).toBe(false);
+
+        // 8. Native link containing a saved word preserves link navigation without intercepting click
+        const linkElement = new MockElement('a');
+        linkElement.setAttribute('href', 'https://example.com');
+        const linkTextWrapper = new MockElement('mark');
+        linkTextWrapper.className = 'vocabulary-word';
+        linkTextWrapper.setAttribute('data-vocab-id', 'voc_saved_in_hl');
+        linkElement.appendChild(linkTextWrapper);
+        container.appendChild(linkElement);
+
+        popover.setAttribute('hidden', '');
+        container.dispatchEvent('click', { button: 0, target: linkTextWrapper });
+        expect(popover.hasAttribute('hidden')).toBe(true);
+
+        expect(mockStorage.get(VOCABULARY_PENDING_STORAGE_KEY)).toBeDefined();
+        manager.destroy();
+      } finally {
+        (global as any).document.getElementById = originalGetElementById;
+      }
+    });
+
+    it('manages synonym navigation without saving synonyms and keeps drawer tabs & statuses independent', async () => {
+      const container = new MockElement('div');
+      container.appendChild(new MockText('An epistemic argument with clear framing.'));
+
+      const popover = new MockElement('div');
+      popover.setAttribute('hidden', '');
+      const wordHeading = new MockElement('h2');
+      const saveButton = new MockElement('button');
+      const synonymNotice = new MockElement('p');
+      synonymNotice.setAttribute('hidden', '');
+      const savedBadge = new MockElement('span');
+      savedBadge.setAttribute('hidden', '');
+      const removeButton = new MockElement('button');
+      removeButton.setAttribute('hidden', '');
+      const backButton = new MockElement('button');
+      backButton.setAttribute('hidden', '');
+      const popoverBody = new MockElement('div');
+
+      const notesTab = new MockElement('button');
+      const vocabTab = new MockElement('button');
+      const notesPanel = new MockElement('div');
+      const vocabPanel = new MockElement('div');
+      vocabPanel.setAttribute('hidden', '');
+      const exportButton = new MockElement('button');
+      const notesStatusBar = new MockElement('div');
+      const notesStatusMsg = new MockElement('span');
+      const notesRetryBtn = new MockElement('button');
+      const vocabStatusBar = new MockElement('div');
+      const vocabStatusMsg = new MockElement('span');
+      const vocabRetryBtn = new MockElement('button');
+      const vocabEmptyState = new MockElement('div');
+      const vocabList = new MockElement('div');
+
+      const originalGetElementById = (global as any).document.getElementById;
+      (global as any).document.getElementById = (id: string) => {
+        const lookupMap: Record<string, MockElement> = {
+          'dictionary-popover': popover,
+          'dictionary-word': wordHeading,
+          'dictionary-save-word-btn': saveButton,
+          'dictionary-saved-badge': savedBadge,
+          'dictionary-remove-word-btn': removeButton,
+          'dictionary-synonym-notice': synonymNotice,
+          'dictionary-back-btn': backButton,
+          'dictionary-body': popoverBody,
+          'drawer-tab-notes': notesTab,
+          'drawer-tab-vocabulary': vocabTab,
+          'drawer-panel-notes': notesPanel,
+          'drawer-panel-vocabulary': vocabPanel,
+          'drawer-export-btn': exportButton,
+          'annotations-sync-status': notesStatusBar,
+          'annotations-sync-message': notesStatusMsg,
+          'annotations-sync-retry': notesRetryBtn,
+          'vocabulary-sync-status': vocabStatusBar,
+          'vocabulary-sync-message': vocabStatusMsg,
+          'vocabulary-sync-retry': vocabRetryBtn,
+          'vocabulary-empty-state': vocabEmptyState,
+          'vocabulary-list': vocabList,
+        };
+        return lookupMap[id] ?? null;
+      };
+
+      const fetchMock = (global as any).fetch as ReturnType<typeof vi.fn>;
+      fetchMock.mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/annotations')) {
+          return {
+            ok: false,
+            status: 503,
+            headers: { get: () => 'application/json' },
+            json: async () => ({ error: 'Notes offline' }),
+          };
+        }
+        if (url.startsWith('/api/vocabulary')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [makeVocabItem({ id: 'voc_saved_root' })],
+          };
+        }
+        if (url.includes('cognitive')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [
+              {
+                word: 'cognitive',
+                meanings: [{ partOfSpeech: 'adjective', definitions: [{ definition: 'Mental.' }] }],
+              },
+            ],
+          };
+        }
+        return { ok: false, status: 404 };
+      });
+
+      saveLocalAnnotations('author/post-tabs', [
+        {
+          id: 'ann_cached_tabs',
+          text: 'An epistemic',
+          prefix: '',
+          suffix: ' argument',
+          color: 'yellow',
+          createdAt: '2026-11-26T10:00:00Z',
+          updatedAt: '2026-11-26T10:00:00Z',
+        },
+      ]);
+
+      try {
+        const manager = new AnnotationManager('author/post-tabs', container as any);
+        await manager.init();
+
+        // Annotations errored while vocabulary succeeded -> statuses stay independent across tab switches
+        expect(manager.getPersistenceStatus().kind).toBe('sync-error');
+        expect(manager.getVocabularyStatus().kind).toBe('confirmed');
+
+        manager.switchDrawerTab('vocabulary', { focusTab: true });
+        expect(manager.getActiveDrawerTab()).toBe('vocabulary');
+        expect(vocabTab.getAttribute('aria-selected')).toBe('true');
+        expect(notesTab.getAttribute('aria-selected')).toBe('false');
+        expect(exportButton.getAttribute('aria-label')).toBe('Export Vocabulary');
+        expect(manager.getPersistenceStatus().kind).toBe('sync-error');
+
+        // Reopen saved root word -> Navigate to synonym -> Back restores root saved state cleanly
+        expect(manager.openSavedVocabularyPopover('voc_saved_root')).toBe(true);
+        expect(saveButton.hasAttribute('hidden')).toBe(true);
+        expect(savedBadge.hasAttribute('hidden')).toBe(false);
+        expect(removeButton.hasAttribute('hidden')).toBe(false);
+
+        await manager.navigateToDictionarySynonym('cognitive');
+        expect(wordHeading.textContent).toBe('cognitive');
+        expect(saveButton.hasAttribute('hidden')).toBe(true);
+        expect(savedBadge.hasAttribute('hidden')).toBe(true);
+        expect(removeButton.hasAttribute('hidden')).toBe(true);
+        expect(synonymNotice.hasAttribute('hidden')).toBe(false);
+        expect(backButton.hasAttribute('hidden')).toBe(false);
+        expect(await manager.saveCurrentDictionaryWord()).toBeNull();
+
+        manager.navigateDictionaryBack();
+        expect(wordHeading.textContent).toBe('epistemic');
+        expect(saveButton.hasAttribute('hidden')).toBe(true);
+        expect(savedBadge.hasAttribute('hidden')).toBe(false);
+        expect(removeButton.hasAttribute('hidden')).toBe(false);
+        expect(backButton.hasAttribute('hidden')).toBe(true);
+
+        manager.destroy();
+      } finally {
+        (global as any).document.getElementById = originalGetElementById;
+      }
+    });
+
+    it('dismisses popover on plain prose click, keeps anchor position on scroll, omits button role inside links, and prevents mobile jump focus theft', async () => {
+      const container = new MockElement('div');
+      const plainParagraph = new MockElement('p');
+      plainParagraph.appendChild(new MockText('Plain prose alongside '));
+      const linkElement = new MockElement('a');
+      linkElement.setAttribute('href', 'https://example.com');
+      const linkWordText = new MockText('linkedword');
+      linkElement.appendChild(linkWordText);
+      plainParagraph.appendChild(linkElement);
+      plainParagraph.appendChild(new MockText(' and heuristic clarity.'));
+      container.appendChild(plainParagraph);
+
+      // Verify wrapVocabularyRange skips interactive button attributes inside <a href>
+      const initialMap = buildTextMap(container as unknown as HTMLElement);
+      const linkStart = initialMap.fullText.indexOf('linkedword');
+      const wrappedInLink = wrapVocabularyRange(
+        initialMap.textNodes,
+        linkStart,
+        linkStart + 'linkedword'.length,
+        { id: 'voc_in_link', word: 'linkedword', surfaceText: 'linkedword' }
+      );
+      expect(wrappedInLink).toHaveLength(1);
+      expect(wrappedInLink[0].hasAttribute('role')).toBe(false);
+      expect(wrappedInLink[0].hasAttribute('tabindex')).toBe(false);
+      expect(wrappedInLink[0].hasAttribute('aria-label')).toBe(false);
+
+      const outsideMap = buildTextMap(container as unknown as HTMLElement);
+      const outsideStart = outsideMap.fullText.indexOf('heuristic');
+      const wrappedOutsideLink = wrapVocabularyRange(
+        outsideMap.textNodes,
+        outsideStart,
+        outsideStart + 'heuristic'.length,
+        { id: 'voc_outside', word: 'heuristic', surfaceText: 'heuristic' }
+      );
+      expect(wrappedOutsideLink[0].getAttribute('role')).toBe('button');
+      expect(wrappedOutsideLink[0].getAttribute('tabindex')).toBe('0');
+
+      const toolbar = new MockElement('div');
+      const popover = new MockElement('div');
+      popover.setAttribute('hidden', '');
+      const wordHeading = new MockElement('h2');
+      const popoverBody = new MockElement('div');
+      const saveButton = new MockElement('button');
+      const savedBadge = new MockElement('span');
+      savedBadge.setAttribute('hidden', '');
+      const removeButton = new MockElement('button');
+      removeButton.setAttribute('hidden', '');
+      const drawer = new MockElement('aside');
+      const backdrop = new MockElement('div');
+      const vocabTrigger = new MockElement('button');
+
+      const globalDoc = (globalThis as unknown as { document: Record<string, unknown> }).document;
+      const globalWin = (globalThis as unknown as { window: Record<string, unknown> }).window;
+      const originalGetElementById = globalDoc.getElementById;
+      globalDoc.getElementById = (id: string) => {
+        const lookupMap: Record<string, MockElement> = {
+          'annotation-toolbar': toolbar,
+          'dictionary-popover': popover,
+          'dictionary-word': wordHeading,
+          'dictionary-body': popoverBody,
+          'dictionary-save-word-btn': saveButton,
+          'dictionary-saved-badge': savedBadge,
+          'dictionary-remove-word-btn': removeButton,
+          'annotations-drawer': drawer,
+          'annotations-backdrop': backdrop,
+          'post-vocab-toggle': vocabTrigger,
+        };
+        return lookupMap[id] ?? null;
+      };
+
+      const windowListeners = new Map<string, Array<(event?: unknown) => void>>();
+      const originalWindowAddEventListener = globalWin.addEventListener;
+      globalWin.addEventListener = (type: string, listener: (event?: unknown) => void) => {
+        const list = windowListeners.get(type) ?? [];
+        list.push(listener);
+        windowListeners.set(type, list);
+      };
+
+      const fetchMock = (globalThis as unknown as { fetch: ReturnType<typeof vi.fn> }).fetch;
+      fetchMock.mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/annotations')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [],
+          };
+        }
+        if (url.startsWith('/api/vocabulary')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [],
+          };
+        }
+        if (url.includes('api.dictionaryapi.dev')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [
+              {
+                word: 'heuristic',
+                meanings: [
+                  {
+                    partOfSpeech: 'noun',
+                    definitions: [
+                      { definition: 'First selected sense.' },
+                      { definition: 'Second omitted sense.' },
+                    ],
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        return { ok: false, status: 404 };
+      });
+
+      try {
+        const manager = new AnnotationManager(
+          'author/post-polish',
+          container as unknown as HTMLElement
+        );
+        await manager.init();
+
+        // Double-click word with trailing whitespace ("heuristic ") -> trims surfaceText & keeps popover anchored on scroll
+        const updatedTextNodes = buildTextMap(container as unknown as HTMLElement).textNodes;
+        const targetNode = updatedTextNodes.find((mapping) =>
+          mapping.node.nodeValue?.includes('heuristic')
+        )!.node;
+        const wordStart = targetNode.nodeValue!.indexOf('heuristic');
+        const selectionMock = {
+          isCollapsed: false,
+          rangeCount: 1,
+          getRangeAt: () => ({
+            commonAncestorContainer: plainParagraph,
+            startContainer: targetNode,
+            startOffset: wordStart,
+            endContainer: targetNode,
+            endOffset: wordStart + 'heuristic '.length,
+            toString: () => 'heuristic ',
+            getBoundingClientRect: () => ({
+              top: 200,
+              left: 100,
+              bottom: 220,
+              right: 180,
+              width: 80,
+              height: 20,
+            }),
+          }),
+          removeAllRanges: vi.fn(),
+        };
+        globalWin.scrollY = 0;
+        globalWin.getSelection = () => selectionMock;
+
+        expect(
+          manager.openDictionaryForSelection(
+            selectionMock as unknown as Selection,
+            selectionMock.getRangeAt() as unknown as Range
+          )
+        ).toBe(true);
+        const topBeforeScroll = popover.style.top;
+
+        await vi.waitFor(() => {
+          expect(popoverBody.innerHTML).toContain('dictionary-definition-checkbox');
+          expect((saveButton as unknown as { disabled?: boolean }).disabled).toBe(false);
+        });
+
+        // Scrolling down 120px must keep document-relative popover top unchanged (not drifting +120px)
+        globalWin.scrollY = 120;
+        for (const scrollHandler of windowListeners.get('scroll') ?? []) {
+          scrollHandler({});
+        }
+        expect(popover.style.top).toBe(topBeforeScroll);
+
+        // Saving with a selected sense re-renders popover without checkboxes and trims whitespace
+        const savedPayloadCapture: Array<{ item?: VocabularyItem }> = [];
+        fetchMock.mockImplementationOnce(async (_url: string, init?: { body?: string }) => {
+          const parsedBody = init?.body ? (JSON.parse(init.body) as { item?: VocabularyItem }) : {};
+          savedPayloadCapture.push(parsedBody);
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              ok: true,
+              item: parsedBody.item,
+              items: parsedBody.item ? [parsedBody.item] : [],
+            }),
+          };
+        });
+        (manager as unknown as { dictionarySelectedSenseKeys: Set<string> }).dictionarySelectedSenseKeys.add(
+          '0:0'
+        );
+        saveButton.focus();
+        expect(globalDoc.activeElement).toBe(saveButton);
+        const savedItem = await manager.saveCurrentDictionaryWord();
+        expect(savedItem).not.toBeNull();
+        expect(savedItem!.surfaceText).toBe('heuristic');
+        expect(savedItem!.suffix.startsWith(' ')).toBe(true);
+        expect(savedPayloadCapture[0].item?.surfaceText).toBe('heuristic');
+        expect(popoverBody.innerHTML).not.toContain('dictionary-definition-checkbox');
+        expect(popoverBody.innerHTML).toContain('First selected sense.');
+        expect(popoverBody.innerHTML).not.toContain('Second omitted sense.');
+        expect(saveButton.hasAttribute('hidden')).toBe(true);
+        expect(savedBadge.hasAttribute('hidden')).toBe(false);
+        expect(removeButton.hasAttribute('hidden')).toBe(false);
+        expect(globalDoc.activeElement).toBe(wordHeading);
+
+        // Single click on plain prose dismisses open Dictionary popover
+        globalWin.getSelection = () => ({ isCollapsed: true, rangeCount: 0 });
+        container.dispatchEvent('click', { button: 0, target: plainParagraph });
+        expect(popover.hasAttribute('hidden')).toBe(true);
+
+        // Mobile jumpToVocabularyWord closes drawer without focusing header trigger
+        globalWin.innerWidth = 375;
+        vocabTrigger.focusCount = 0;
+        manager.openDrawer('vocabulary', vocabTrigger as unknown as HTMLElement);
+        expect(drawer.getAttribute('aria-modal')).toBe('true');
+
+        const liveSavedMark = container.querySelector(
+          `mark.vocabulary-word[data-vocab-id="${savedItem!.id}"]`
+        ) as MockElement & { scrollIntoView?: ReturnType<typeof vi.fn> };
+        liveSavedMark.scrollIntoView = vi.fn();
+        vocabTrigger.focusCount = 0;
+        manager.jumpToVocabularyWord(savedItem!.id);
+
+        expect(liveSavedMark.scrollIntoView).toHaveBeenCalledTimes(1);
+        expect(drawer.classList.contains('open')).toBe(false);
+        expect(drawer.hasAttribute('aria-modal')).toBe(false);
+        expect(vocabTrigger.focusCount).toBe(0);
+
+        manager.destroy();
+      } finally {
+        globalDoc.getElementById = originalGetElementById;
+        globalWin.addEventListener = originalWindowAddEventListener;
+      }
+    });
+
+    it('cancels export feedback timer when switching tabs so button keeps the active tab label', async () => {
+      vi.useFakeTimers();
+      const container = new MockElement('div');
+      const exportButton = new MockElement('button');
+      const notesTab = new MockElement('button');
+      const vocabTab = new MockElement('button');
+      const notesPanel = new MockElement('div');
+      const vocabPanel = new MockElement('div');
+
+      const globalDoc = (globalThis as unknown as { document: Record<string, unknown> }).document;
+      const originalGetElementById = globalDoc.getElementById;
+      globalDoc.getElementById = (id: string) => {
+        if (id === 'drawer-export-btn') return exportButton;
+        if (id === 'drawer-tab-notes') return notesTab;
+        if (id === 'drawer-tab-vocabulary') return vocabTab;
+        if (id === 'drawer-panel-notes') return notesPanel;
+        if (id === 'drawer-panel-vocabulary') return vocabPanel;
+        return null;
+      };
+
+      const originalNavigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          clipboard: {
+            writeText: vi.fn(async () => undefined),
+          },
+        },
+      });
+
+      const fetchMock = (globalThis as unknown as { fetch: ReturnType<typeof vi.fn> }).fetch;
+      fetchMock.mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => [],
+      });
+
+      try {
+        const manager = new AnnotationManager(
+          'author/post-export-tab',
+          container as unknown as HTMLElement
+        );
+        await manager.init();
+
+        manager.switchDrawerTab('vocabulary', { focusTab: false });
+        expect(exportButton.getAttribute('aria-label')).toBe('Export Vocabulary');
+
+        exportButton.dispatchEvent('click', {});
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(exportButton.innerHTML).toContain('Copied!');
+
+        // Switch back to notes tab before 2s timer expires
+        manager.switchDrawerTab('notes', { focusTab: false });
+        expect(exportButton.getAttribute('aria-label')).toBe('Export Notes');
+        expect(exportButton.innerHTML).toContain('Export Notes');
+
+        await vi.advanceTimersByTimeAsync(2500);
+        expect(exportButton.getAttribute('aria-label')).toBe('Export Notes');
+        expect(exportButton.innerHTML).toContain('Export Notes');
+
+        manager.destroy();
+      } finally {
+        vi.useRealTimers();
+        globalDoc.getElementById = originalGetElementById;
+        if (originalNavigatorDescriptor) {
+          Object.defineProperty(globalThis, 'navigator', originalNavigatorDescriptor);
+        } else {
+          delete (globalThis as Record<string, unknown>).navigator;
+        }
+      }
+    });
+
+    it('does not dismiss a newer lookup when a delayed delete completes, and preserves list focus on status-only updates', async () => {
+      const container = new MockElement('div');
+      const paragraph = new MockElement('p');
+      const textNode = new MockText('An epistemic frame and pragmatic choice.');
+      paragraph.appendChild(textNode);
+      container.appendChild(paragraph);
+
+      const popover = new MockElement('div');
+      popover.setAttribute('hidden', '');
+      const wordHeading = new MockElement('h2');
+      const popoverBody = new MockElement('div');
+      const saveButton = new MockElement('button');
+      const savedBadge = new MockElement('span');
+      savedBadge.setAttribute('hidden', '');
+      const removeButton = new MockElement('button');
+      removeButton.setAttribute('hidden', '');
+      const vocabList = new MockElement('div');
+      const vocabEmpty = new MockElement('div');
+      const vocabStatusBar = new MockElement('div');
+      const vocabStatusMsg = new MockElement('span');
+      const vocabRetryBtn = new MockElement('button');
+
+      let vocabInnerHtmlWrites = 0;
+      let storedVocabHtml = '';
+      Object.defineProperty(vocabList, 'innerHTML', {
+        configurable: true,
+        get: () => storedVocabHtml,
+        set: (nextHtml: string) => {
+          vocabInnerHtmlWrites += 1;
+          storedVocabHtml = nextHtml;
+        },
+      });
+
+      const globalDoc = (globalThis as unknown as { document: Record<string, unknown> }).document;
+      const globalWin = (globalThis as unknown as { window: Record<string, unknown> }).window;
+      const originalGetElementById = globalDoc.getElementById;
+      globalDoc.getElementById = (id: string) => {
+        const lookupMap: Record<string, MockElement> = {
+          'dictionary-popover': popover,
+          'dictionary-word': wordHeading,
+          'dictionary-body': popoverBody,
+          'dictionary-save-word-btn': saveButton,
+          'dictionary-saved-badge': savedBadge,
+          'dictionary-remove-word-btn': removeButton,
+          'vocabulary-list': vocabList,
+          'vocabulary-empty-state': vocabEmpty,
+          'vocabulary-sync-status': vocabStatusBar,
+          'vocabulary-sync-message': vocabStatusMsg,
+          'vocabulary-sync-retry': vocabRetryBtn,
+        };
+        return lookupMap[id] ?? null;
+      };
+
+      const savedRoot = makeVocabItem({
+        id: 'voc_focus_1',
+        word: 'epistemic',
+        surfaceText: 'epistemic',
+        prefix: 'An ',
+        suffix: ' frame',
+      });
+
+      const deleteSyncGate = Promise.withResolvers<void>();
+      const fetchMock = (globalThis as unknown as { fetch: ReturnType<typeof vi.fn> }).fetch;
+      fetchMock.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
+        if (url.startsWith('/api/annotations')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [],
+          };
+        }
+        if (url.startsWith('/api/vocabulary') && init?.method === 'DELETE') {
+          await deleteSyncGate.promise;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({ ok: true, deleted: 'voc_focus_1', existed: true, items: [] }),
+          };
+        }
+        if (url.startsWith('/api/vocabulary')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [savedRoot],
+          };
+        }
+        if (url.includes('pragmatic')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [
+              {
+                word: 'pragmatic',
+                meanings: [{ partOfSpeech: 'adjective', definitions: [{ definition: 'Practical.' }] }],
+              },
+            ],
+          };
+        }
+        return { ok: false, status: 404 };
+      });
+
+      try {
+        const manager = new AnnotationManager(
+          'author/post-focus-session',
+          container as unknown as HTMLElement
+        );
+        await manager.init();
+        const writesAfterInit = vocabInnerHtmlWrites;
+        expect(writesAfterInit).toBeGreaterThanOrEqual(1);
+
+        // Status-only persistence notification (pending -> confirmed with same item) must NOT rewrite list or steal focus
+        const focusedAudioBtn = new MockElement('button');
+        focusedAudioBtn.setAttribute('data-action', 'vocab-audio');
+        focusedAudioBtn.setAttribute('data-vocab-id', 'voc_focus_1');
+        vocabList.appendChild(focusedAudioBtn);
+        focusedAudioBtn.focus();
+        expect(globalDoc.activeElement).toBe(focusedAudioBtn);
+
+        (
+          manager as unknown as {
+            _handleVocabularyStateChange: (items: VocabularyItem[], status: PersistenceStatus) => void;
+          }
+        )._handleVocabularyStateChange([savedRoot], {
+          kind: 'pending',
+          pendingCount: 1,
+          message: 'Saving 1 change…',
+          canRetry: true,
+        });
+        expect(vocabInnerHtmlWrites).toBe(writesAfterInit);
+        expect(globalDoc.activeElement).toBe(focusedAudioBtn);
+
+        // Re-rendering when a second item arrives must restore focus to matching [data-action][data-vocab-id]
+        const replacementAudioBtn = new MockElement('button');
+        const originalQuerySelector = vocabList.querySelector.bind(vocabList);
+        vocabList.querySelector = (selector: string) => {
+          if (selector === '[data-action="vocab-audio"][data-vocab-id="voc_focus_1"]') {
+            return replacementAudioBtn;
+          }
+          return originalQuerySelector(selector);
+        };
+        const secondItem = makeVocabItem({
+          id: 'voc_focus_2',
+          word: 'pragmatic',
+          surfaceText: 'pragmatic',
+          prefix: 'frame and ',
+          suffix: ' choice.',
+        });
+        (
+          manager as unknown as {
+            _handleVocabularyStateChange: (items: VocabularyItem[], status: PersistenceStatus) => void;
+          }
+        )._handleVocabularyStateChange([savedRoot, secondItem], {
+          kind: 'confirmed',
+          pendingCount: 0,
+          message: '',
+          canRetry: false,
+        });
+        expect(vocabInnerHtmlWrites).toBe(writesAfterInit + 1);
+        expect(globalDoc.activeElement).toBe(replacementAudioBtn);
+
+        // Delayed removal from popover: open "epistemic", click Remove while DELETE is in flight, then open "pragmatic"
+        expect(manager.openSavedVocabularyPopover('voc_focus_1')).toBe(true);
+        removeButton.dispatchEvent('click', {});
+
+        const pragStart = textNode.nodeValue!.indexOf('pragmatic');
+        const pragRange = {
+          commonAncestorContainer: paragraph,
+          startContainer: textNode,
+          startOffset: pragStart,
+          endContainer: textNode,
+          endOffset: pragStart + 'pragmatic'.length,
+          toString: () => 'pragmatic',
+          getBoundingClientRect: () => ({
+            top: 40,
+            left: 40,
+            bottom: 60,
+            right: 120,
+            width: 80,
+            height: 20,
+          }),
+        };
+        const pragSelection = {
+          isCollapsed: false,
+          rangeCount: 1,
+          getRangeAt: () => pragRange,
+          removeAllRanges: vi.fn(),
+        };
+        globalWin.getSelection = () => pragSelection;
+        expect(
+          manager.openDictionaryForSelection(
+            pragSelection as unknown as Selection,
+            pragRange as unknown as Range
+          )
+        ).toBe(true);
+
+        // Complete delayed DELETE; the newer "pragmatic" lookup popover must remain open
+        deleteSyncGate.resolve();
+        await vi.waitFor(() => {
+          expect(manager.getVocabularyStatus().kind).toBe('confirmed');
+          expect(wordHeading.textContent).toBe('pragmatic');
+        });
+        expect(popover.hasAttribute('hidden')).toBe(false);
+
+        manager.destroy();
+      } finally {
+        globalDoc.getElementById = originalGetElementById;
+      }
+    });
+
+    it('moves focus to the dictionary heading on synonym, back, and retry navigation', async () => {
+      const container = new MockElement('div');
+      const paragraph = new MockElement('p');
+      const textNode = new MockText('A quixotic plan and a transient failure.');
+      paragraph.appendChild(textNode);
+      container.appendChild(paragraph);
+
+      const popover = new MockElement('div');
+      popover.setAttribute('hidden', '');
+      const wordHeading = new MockElement('h2');
+      const backButton = new MockElement('button');
+      backButton.setAttribute('hidden', '');
+      const popoverBody = new MockElement('div');
+      const saveButton = new MockElement('button');
+      const synonymChip = new MockElement('button');
+      const retryLookupButton = new MockElement('button');
+      popoverBody.querySelector = (selector: string) => {
+        if (selector === '#dictionary-lookup-retry-btn') {
+          return retryLookupButton;
+        }
+        return null;
+      };
+
+      const globalDoc = (globalThis as unknown as { document: Record<string, unknown> }).document;
+      const originalGetElementById = globalDoc.getElementById;
+      globalDoc.getElementById = (id: string) => {
+        const elementMap: Record<string, MockElement> = {
+          'dictionary-popover': popover,
+          'dictionary-word': wordHeading,
+          'dictionary-back-btn': backButton,
+          'dictionary-body': popoverBody,
+          'dictionary-save-word-btn': saveButton,
+        };
+        return elementMap[id] ?? null;
+      };
+
+      let failTransientOnce = true;
+      const fetchMock = (globalThis as unknown as { fetch: ReturnType<typeof vi.fn> }).fetch;
+      fetchMock.mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [],
+          };
+        }
+        if (url.includes('quixotic')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [
+              {
+                word: 'quixotic',
+                meanings: [
+                  {
+                    partOfSpeech: 'adjective',
+                    definitions: [{ definition: 'Exceedingly idealistic.', synonyms: ['idealistic'] }],
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        if (url.includes('idealistic')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [
+              {
+                word: 'idealistic',
+                meanings: [
+                  {
+                    partOfSpeech: 'adjective',
+                    definitions: [{ definition: 'Characterized by idealism.' }],
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        if (url.includes('transient')) {
+          if (failTransientOnce) {
+            failTransientOnce = false;
+            throw new Error('Temporary network outage');
+          }
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [
+              {
+                word: 'transient',
+                meanings: [
+                  {
+                    partOfSpeech: 'adjective',
+                    definitions: [{ definition: 'Lasting only for a short time.' }],
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        return { ok: false, status: 404 };
+      });
+
+      try {
+        const manager = new AnnotationManager(
+          'author/post-dict-focus',
+          container as unknown as HTMLElement
+        );
+        await manager.init();
+
+        const makeRange = (word: string) => {
+          const wordStart = textNode.nodeValue!.indexOf(word);
+          return {
+            commonAncestorContainer: paragraph,
+            startContainer: textNode,
+            startOffset: wordStart,
+            endContainer: textNode,
+            endOffset: wordStart + word.length,
+            toString: () => word,
+            getBoundingClientRect: () => ({
+              top: 40,
+              left: 40,
+              bottom: 60,
+              right: 120,
+              width: 80,
+              height: 20,
+            }),
+          };
+        };
+
+        const firstRange = makeRange('quixotic');
+        expect(
+          manager.openDictionaryForSelection(
+            {
+              isCollapsed: false,
+              rangeCount: 1,
+              getRangeAt: () => firstRange,
+              removeAllRanges: vi.fn(),
+            } as unknown as Selection,
+            firstRange as unknown as Range
+          )
+        ).toBe(true);
+
+        await vi.waitFor(() => {
+          expect(wordHeading.textContent).toBe('quixotic');
+        });
+
+        // Navigating to a synonym destroys synonymChip in #dictionary-body; focus must move to wordHeading
+        synonymChip.focus();
+        expect(globalDoc.activeElement).toBe(synonymChip);
+        const focusCountBeforeSynonym = wordHeading.focusCount;
+        await manager.navigateToDictionarySynonym('idealistic');
+        expect(wordHeading.focusCount).toBeGreaterThan(focusCountBeforeSynonym);
+        expect(globalDoc.activeElement).toBe(wordHeading);
+        expect(backButton.hasAttribute('hidden')).toBe(false);
+
+        // Navigating back hides backButton when returning to root; focus must move to wordHeading
+        backButton.focus();
+        expect(globalDoc.activeElement).toBe(backButton);
+        const focusCountBeforeBack = wordHeading.focusCount;
+        manager.navigateDictionaryBack();
+        expect(wordHeading.focusCount).toBeGreaterThan(focusCountBeforeBack);
+        expect(globalDoc.activeElement).toBe(wordHeading);
+        expect(backButton.hasAttribute('hidden')).toBe(true);
+
+        // Retrying a failed lookup replaces the Retry button; focus must move to wordHeading
+        const retryRange = makeRange('transient');
+        expect(
+          manager.openDictionaryForSelection(
+            {
+              isCollapsed: false,
+              rangeCount: 1,
+              getRangeAt: () => retryRange,
+              removeAllRanges: vi.fn(),
+            } as unknown as Selection,
+            retryRange as unknown as Range
+          )
+        ).toBe(true);
+
+        await vi.waitFor(() => {
+          expect(popoverBody.innerHTML).toContain('dictionary-lookup-retry-btn');
+        });
+
+        retryLookupButton.focus();
+        expect(globalDoc.activeElement).toBe(retryLookupButton);
+        const focusCountBeforeRetry = wordHeading.focusCount;
+        retryLookupButton.dispatchEvent('click', {});
+        expect(wordHeading.focusCount).toBeGreaterThan(focusCountBeforeRetry);
+        expect(globalDoc.activeElement).toBe(wordHeading);
+
+        await vi.waitFor(() => {
+          expect(popoverBody.innerHTML).toContain('Lasting only for a short time.');
+        });
+
+        manager.destroy();
+      } finally {
+        globalDoc.getElementById = originalGetElementById;
+      }
+    });
+
+    it('renders additional saved definitions inside a disclosure and skips disabled jump buttons on deletion focus', async () => {
+      const container = new MockElement('div');
+      const paragraph = new MockElement('p');
+      const textNode = new MockText('Only lucid survives here.');
+      paragraph.appendChild(textNode);
+      container.appendChild(paragraph);
+
+      const vocabList = new MockElement('div');
+      const vocabEmpty = new MockElement('div');
+      const vocabTab = new MockElement('button');
+
+      const buildCardNode = (id: string, jumpDisabled: boolean) => {
+        const card = new MockElement('article');
+        card.className = 'vocabulary-card';
+        card.setAttribute('data-vocab-id', id);
+
+        const jumpButton = new MockElement('button');
+        jumpButton.setAttribute('data-action', 'vocab-jump');
+        jumpButton.setAttribute('data-vocab-id', id);
+        if (jumpDisabled) {
+          jumpButton.setAttribute('disabled', '');
+          jumpButton.setAttribute('aria-disabled', 'true');
+        }
+
+        const audioButton = new MockElement('button');
+        audioButton.setAttribute('data-action', 'vocab-audio');
+        audioButton.setAttribute('data-vocab-id', id);
+
+        const deleteButton = new MockElement('button');
+        deleteButton.setAttribute('data-action', 'vocab-delete');
+        deleteButton.setAttribute('data-vocab-id', id);
+
+        card.appendChild(jumpButton);
+        card.appendChild(audioButton);
+        card.appendChild(deleteButton);
+        return { card, jumpButton, audioButton, deleteButton };
+      };
+
+      const secondCard = buildCardNode('voc_unanchored', true);
+      const originalQuerySelectorAll = vocabList.querySelectorAll.bind(vocabList);
+      vocabList.querySelectorAll = (selector: string) => {
+        if (selector === '.vocabulary-card') {
+          return [secondCard.card];
+        }
+        return originalQuerySelectorAll(selector);
+      };
+
+      const globalDoc = (globalThis as unknown as { document: Record<string, unknown> }).document;
+      const originalGetElementById = globalDoc.getElementById;
+      globalDoc.getElementById = (id: string) => {
+        if (id === 'vocabulary-list') return vocabList;
+        if (id === 'vocabulary-empty-state') return vocabEmpty;
+        if (id === 'drawer-tab-vocabulary') return vocabTab;
+        return null;
+      };
+
+      const anchoredFirst = makeVocabItem({
+        id: 'voc_anchored_first',
+        word: 'lucid',
+        surfaceText: 'lucid',
+        prefix: 'Only ',
+        suffix: ' survives',
+      });
+      const unanchoredMultiDef = makeVocabItem({
+        id: 'voc_unanchored',
+        word: 'arcane',
+        surfaceText: 'arcane',
+        prefix: 'missing context ',
+        suffix: ' passage',
+        meanings: [
+          {
+            partOfSpeech: 'adjective',
+            definitions: [
+              { definition: 'Understood by few.' },
+              { definition: 'Mysterious or secret.', example: 'Arcane rituals.' },
+              { definition: 'Requiring specialized knowledge.' },
+            ],
+          },
+        ],
+      });
+
+      const fetchMock = (globalThis as unknown as { fetch: ReturnType<typeof vi.fn> }).fetch;
+      fetchMock.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.startsWith('/api/annotations')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [],
+          };
+        }
+        if (url.startsWith('/api/vocabulary') && init?.method === 'DELETE') {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => ({
+              ok: true,
+              deleted: 'voc_anchored_first',
+              existed: true,
+              items: [unanchoredMultiDef],
+            }),
+          };
+        }
+        if (url.startsWith('/api/vocabulary')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [anchoredFirst, unanchoredMultiDef],
+          };
+        }
+        return { ok: false, status: 404 };
+      });
+
+      try {
+        const manager = new AnnotationManager(
+          'author/post-vocab-disclosure',
+          container as unknown as HTMLElement
+        );
+        await manager.init();
+
+        // Extra saved definitions must be reviewable in the drawer card HTML via <details>
+        expect(vocabList.innerHTML).toContain('Passage unavailable');
+        expect(vocabList.innerHTML).toContain('<details class="vocabulary-card-more">');
+        expect(vocabList.innerHTML).toContain('<summary class="vocabulary-card-more-toggle">+2 more</summary>');
+        expect(vocabList.innerHTML).toContain('Understood by few.');
+        expect(vocabList.innerHTML).toContain('Mysterious or secret.');
+        expect(vocabList.innerHTML).toContain('Arcane rituals.');
+        expect(vocabList.innerHTML).toContain('Requiring specialized knowledge.');
+
+        // Deleting first card leaves adjacent unanchored card whose jumpButton is disabled: focus must land on audioButton
+        (manager as unknown as { pendingVocabFocusIndex: number | null }).pendingVocabFocusIndex = 0;
+        await manager.deleteVocabularyItem('voc_anchored_first');
+        expect(secondCard.jumpButton.focusCount).toBe(0);
+        expect(globalDoc.activeElement).toBe(secondCard.audioButton);
+
+        // If no control on the adjacent card is enabled, focus falls back to the Vocabulary tab
+        secondCard.audioButton.setAttribute('disabled', '');
+        secondCard.deleteButton.setAttribute('disabled', '');
+        (manager as unknown as { pendingVocabFocusIndex: number | null }).pendingVocabFocusIndex = 0;
+        manager.updateVocabularyUI();
+        expect(globalDoc.activeElement).toBe(vocabTab);
+
+        manager.destroy();
+      } finally {
+        globalDoc.getElementById = originalGetElementById;
+      }
+    });
+
+    it('rerenders the vocabulary drawer when a secondary definition or its example changes without changing count', async () => {
+      const container = new MockElement('div');
+      const paragraph = new MockElement('p');
+      paragraph.appendChild(new MockText('An arcane symbol.'));
+      container.appendChild(paragraph);
+
+      const vocabList = new MockElement('div');
+      const vocabEmpty = new MockElement('div');
+
+      const globalDoc = (globalThis as unknown as { document: Record<string, unknown> }).document;
+      const originalGetElementById = globalDoc.getElementById;
+      globalDoc.getElementById = (id: string) => {
+        if (id === 'vocabulary-list') return vocabList;
+        if (id === 'vocabulary-empty-state') return vocabEmpty;
+        return null;
+      };
+
+      const initialItem = makeVocabItem({
+        id: 'voc_secondary_update',
+        word: 'arcane',
+        surfaceText: 'arcane',
+        prefix: 'An ',
+        suffix: ' symbol.',
+        meanings: [
+          {
+            partOfSpeech: 'adjective',
+            definitions: [
+              { definition: 'Understood by few.' },
+              { definition: 'Original second sense.', example: 'Original example.' },
+            ],
+          },
+        ],
+      });
+
+      const fetchMock = (globalThis as unknown as { fetch: ReturnType<typeof vi.fn> }).fetch;
+      fetchMock.mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/annotations')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [],
+          };
+        }
+        if (url.startsWith('/api/vocabulary')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => [initialItem],
+          };
+        }
+        return { ok: false, status: 404 };
+      });
+
+      try {
+        const manager = new AnnotationManager(
+          'author/post-vocab-secondary-update',
+          container as unknown as HTMLElement
+        );
+        await manager.init();
+
+        expect(vocabList.innerHTML).toContain('Original second sense.');
+        expect(vocabList.innerHTML).toContain('Original example.');
+
+        const handleStateChange = (
+          manager as unknown as {
+            _handleVocabularyStateChange: (items: VocabularyItem[], status: PersistenceStatus) => void;
+          }
+        )._handleVocabularyStateChange.bind(manager);
+
+        const updatedDefinitionItem = makeVocabItem({
+          ...initialItem,
+          meanings: [
+            {
+              partOfSpeech: 'adjective',
+              definitions: [
+                { definition: 'Understood by few.' },
+                { definition: 'Updated second sense.', example: 'Original example.' },
+              ],
+            },
+          ],
+        });
+        handleStateChange([updatedDefinitionItem], {
+          kind: 'confirmed',
+          pendingCount: 0,
+          message: '',
+          canRetry: false,
+        });
+
+        expect(vocabList.innerHTML).toContain('Updated second sense.');
+        expect(vocabList.innerHTML).not.toContain('Original second sense.');
+
+        const updatedExampleItem = makeVocabItem({
+          ...initialItem,
+          meanings: [
+            {
+              partOfSpeech: 'adjective',
+              definitions: [
+                { definition: 'Understood by few.' },
+                { definition: 'Updated second sense.', example: 'Revised example.' },
+              ],
+            },
+          ],
+        });
+        handleStateChange([updatedExampleItem], {
+          kind: 'confirmed',
+          pendingCount: 0,
+          message: '',
+          canRetry: false,
+        });
+
+        expect(vocabList.innerHTML).toContain('Revised example.');
+        expect(vocabList.innerHTML).not.toContain('Original example.');
+
+        manager.destroy();
+      } finally {
+        globalDoc.getElementById = originalGetElementById;
+      }
+    });
+  });
 });
+
+class FakeInline extends MockElement {
+  constructor(tag: string, content: string) {
+    super(tag);
+    this.appendChild(new MockText(content));
+  }
+}

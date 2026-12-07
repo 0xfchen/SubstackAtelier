@@ -177,7 +177,7 @@ describe('json-file-store', () => {
       filePath: targetPath,
       createEmpty: () => ({ entries: {} }),
       validate: validateSampleRecord,
-      fs: fakeFs,
+      fileSystem: fakeFs,
     });
 
     await expect(store.read()).rejects.toMatchObject({
@@ -205,7 +205,7 @@ describe('json-file-store', () => {
       filePath: targetPath,
       createEmpty: () => ({ entries: {} }),
       validate: validateSampleRecord,
-      fs: faultInjectingFs,
+      fileSystem: faultInjectingFs,
     });
 
     await expect(
@@ -253,7 +253,7 @@ describe('json-file-store', () => {
       filePath: targetPath,
       createEmpty: () => ({ entries: {} }),
       validate: validateSampleRecord,
-      fs: faultInjectingFs,
+      fileSystem: faultInjectingFs,
     });
 
     await expect(

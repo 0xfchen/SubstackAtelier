@@ -1135,4 +1135,158 @@ describe('persistence controller', () => {
     });
     controller.destroy();
   });
+
+  it('reconciles canonical IDs for later queued updates/deletes, interrupted persistence, lost acks, and waiting tabs', async () => {
+    const sharedStorage = new FakeBrowserStorage();
+    const lockManager = new FakeLockManager();
+    const tab1Events = new FakeEventTarget();
+    const tab2Events = new FakeEventTarget();
+
+    let canonicalStore: SampleItem[] = [{ id: 'canonical_1', label: 'initial server' }];
+    let dropCreateAckOnce = true;
+    const createInFlight = Promise.withResolvers<void>();
+    let releaseCreate = false;
+
+    const makeReconcilingApi = (): PersistenceApiAdapter<SampleItem> => ({
+      fetchSnapshot: async () => ({
+        status: 'ok',
+        items: canonicalStore.map((item) => ({ ...item })),
+      }),
+      sendOperation: async (_scopeKey, operation) => {
+        if (operation.type === 'create') {
+          if (!releaseCreate) {
+            await createInFlight.promise;
+          }
+          // Deduplicate any create onto canonical_1
+          const nextCanonical: SampleItem = {
+            id: 'canonical_1',
+            label: operation.item?.label ?? 'deduped',
+            updatedAt: '2026-11-26T20:00:00Z',
+          };
+          const existingIdx = canonicalStore.findIndex((item) => item.id === 'canonical_1');
+          if (existingIdx >= 0) {
+            canonicalStore[existingIdx] = nextCanonical;
+          } else {
+            canonicalStore.push(nextCanonical);
+          }
+          if (dropCreateAckOnce) {
+            dropCreateAckOnce = false;
+            return { status: 'transient-error', message: 'Dropped create ack' };
+          }
+          return {
+            status: 'ok',
+            item: nextCanonical,
+            snapshot: canonicalStore.map((item) => ({ ...item })),
+          };
+        }
+
+        if (operation.type === 'update') {
+          const targetIdx = canonicalStore.findIndex((item) => item.id === operation.itemId);
+          if (targetIdx < 0) {
+            return {
+              status: 'obsolete',
+              snapshot: canonicalStore.map((item) => ({ ...item })),
+            };
+          }
+          const updated: SampleItem = {
+            id: operation.itemId,
+            label: operation.item?.label ?? '',
+            updatedAt: '2026-11-26T20:01:00Z',
+          };
+          canonicalStore[targetIdx] = updated;
+          return {
+            status: 'ok',
+            item: updated,
+            snapshot: canonicalStore.map((item) => ({ ...item })),
+          };
+        }
+
+        canonicalStore = canonicalStore.filter((item) => item.id !== operation.itemId);
+        return {
+          status: 'ok',
+          snapshot: canonicalStore.map((item) => ({ ...item })),
+        };
+      },
+    });
+
+    const remappedHistory: Array<[string, string]> = [];
+    const buildController = (events: FakeEventTarget) =>
+      new PersistenceController<SampleItem>({
+        lockManager,
+        scopeKey: 'canon-post',
+        cacheStorageKey: 'canon_cache',
+        pendingStorageKey: 'canon_pending',
+        getItemId: (item) => item.id,
+        validateItem: validateSampleItem,
+        withItemId: (item, id) => ({ ...item, id }),
+        onItemIdReconciled: (prevId, canonId) => {
+          remappedHistory.push([prevId, canonId]);
+        },
+        api: makeReconcilingApi(),
+        storage: sharedStorage,
+        eventTarget: events,
+        maxAutoRetries: 0,
+      });
+
+    const tab1 = buildController(tab1Events);
+    const tab2 = buildController(tab2Events);
+    await Promise.all([tab1.init(), tab2.init()]);
+
+    // Enqueue create with provisional client ID, then update & delete while create is in flight
+    tab1.enqueueCreate({ id: 'temp_client_1', label: 'offline create' });
+    const firstFlush = tab1.flushQueue();
+    tab1.enqueueUpdate({ id: 'temp_client_1', label: 'edited before ack' });
+    tab1.enqueueDelete('temp_client_1');
+
+    releaseCreate = true;
+    createInFlight.resolve();
+    await firstFlush;
+
+    // Create ack was lost -> retry after simulated reload reconciles & deletes canonical_1
+    tab1.destroy();
+    const reloaded = buildController(tab1Events);
+    await reloaded.init();
+
+    // Waiting second tab receives storage update and observes clean canonical empty state
+    tab2Events.dispatch('storage', { key: 'canon_pending' });
+    tab2Events.dispatch('storage', { key: 'canon_cache' });
+
+    expect(remappedHistory).toContainEqual(['temp_client_1', 'canonical_1']);
+    expect(reloaded.getPendingOperations()).toEqual([]);
+    expect(canonicalStore).toEqual([]);
+    expect(reloaded.getVisibleItems()).toEqual([]);
+    expect(tab2.getVisibleItems()).toEqual([]);
+
+    // Simulated interrupted write: confirmed cache updated to canonical_1, pending still has temp create
+    canonicalStore = [{ id: 'canonical_1', label: 'interrupted' }];
+    sharedStorage.seedJson('canon_cache', {
+      'canon-post': [{ id: 'canonical_1', label: 'interrupted', updatedAt: '2026-11-26T20:00:00Z' }],
+    });
+    sharedStorage.seedJson('canon_pending', {
+      'canon-post': [
+        {
+          opId: 'op_c2',
+          type: 'create',
+          itemId: 'temp_client_2',
+          item: { id: 'temp_client_2', label: 'interrupted' },
+          queuedAt: '2026-11-26T20:02:00Z',
+        },
+        {
+          opId: 'op_d2',
+          type: 'delete',
+          itemId: 'temp_client_2',
+          queuedAt: '2026-11-26T20:03:00Z',
+        },
+      ],
+    });
+    const afterInterrupt = buildController(tab1Events);
+    await afterInterrupt.init();
+    expect(afterInterrupt.getPendingOperations()).toEqual([]);
+    expect(canonicalStore).toEqual([]);
+    expect(afterInterrupt.getVisibleItems()).toEqual([]);
+
+    reloaded.destroy();
+    tab2.destroy();
+    afterInterrupt.destroy();
+  });
 });

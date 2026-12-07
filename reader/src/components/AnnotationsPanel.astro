@@ -11,67 +11,138 @@ const { slug = '' } = Astro.props;
   class="annotations-drawer"
   id="annotations-drawer"
   role="dialog"
-  aria-label="Annotations and notes"
+  aria-label="Notes and vocabulary drawer"
   aria-hidden="true"
   data-slug={slug}
+  tabindex="-1"
 >
   <div class="annotations-drawer-header">
-    <h2 class="annotations-drawer-title">
-      <span>✏️</span> Notes & Highlights
-      <span class="post-notes-badge" id="drawer-notes-count" style="margin-left: 8px;">0</span>
-    </h2>
-    <div style="display: flex; align-items: center; gap: 8px;">
+    <div class="annotations-drawer-tabs" role="tablist" aria-label="Drawer sections">
       <button
         type="button"
-        class="annotation-action-btn"
-        id="drawer-export-btn"
-        title="Export highlights as Markdown"
-        aria-label="Export highlights"
+        class="drawer-tab"
+        id="drawer-tab-notes"
+        role="tab"
+        data-drawer-tab="notes"
+        aria-controls="drawer-panel-notes"
+        aria-selected="true"
+        tabindex="0"
       >
-        <span>📋</span> Export
+        <span>✏️</span> Notes
+        <span class="post-notes-badge" id="drawer-notes-count">0</span>
       </button>
       <button
         type="button"
-        class="annotations-drawer-close"
-        id="annotations-drawer-close"
-        aria-label="Close notes drawer"
+        class="drawer-tab"
+        id="drawer-tab-vocabulary"
+        role="tab"
+        data-drawer-tab="vocabulary"
+        aria-controls="drawer-panel-vocabulary"
+        aria-selected="false"
+        tabindex="-1"
       >
-        &times;
+        <span>📖</span> Vocabulary
+        <span class="post-notes-badge" id="drawer-vocab-count">0</span>
       </button>
     </div>
-  </div>
-  <div
-    class="annotations-sync-bar"
-    id="annotations-sync-status"
-    data-status="confirmed"
-    role="status"
-    aria-live="polite"
-    hidden
-  >
-    <span class="annotations-sync-message" id="annotations-sync-message"></span>
     <button
       type="button"
-      class="annotations-sync-retry"
-      id="annotations-sync-retry"
-      hidden
+      class="annotations-drawer-close"
+      id="annotations-drawer-close"
+      aria-label="Close drawer"
     >
-      Retry
+      &times;
     </button>
   </div>
-  <div class="annotations-drawer-body" id="annotations-drawer-body">
-    <div class="annotations-empty-state" id="annotations-empty-state">
-      <div class="annotations-empty-icon">📝</div>
-      <p style="font-weight: 500; margin: 0;">No highlights yet</p>
-      <p style="font-size: var(--text-footnote); margin: 0;">
-        Select any text in the article to highlight or take notes.
-      </p>
-    </div>
+
+  <div
+    class="drawer-tab-panel"
+    id="drawer-panel-notes"
+    role="tabpanel"
+    aria-labelledby="drawer-tab-notes"
+    tabindex="0"
+  >
     <div
-      class="annotations-list"
-      id="annotations-list"
-      style="display: none; flex-direction: column; gap: var(--space-3);"
+      class="annotations-sync-bar"
+      id="annotations-sync-status"
+      data-status="confirmed"
+      role="status"
+      aria-live="polite"
+      hidden
     >
+      <span class="annotations-sync-message" id="annotations-sync-message"></span>
+      <button
+        type="button"
+        class="annotations-sync-retry"
+        id="annotations-sync-retry"
+        hidden
+      >
+        Retry
+      </button>
     </div>
+    <div class="annotations-drawer-body" id="annotations-drawer-body">
+      <div class="annotations-empty-state" id="annotations-empty-state">
+        <div class="annotations-empty-icon">📝</div>
+        <p style="font-weight: 500; margin: 0;">No highlights yet</p>
+        <p style="font-size: var(--text-footnote); margin: 0;">
+          Select any text in the article to highlight or take notes.
+        </p>
+      </div>
+      <div
+        class="annotations-list"
+        id="annotations-list"
+        style="display: none; flex-direction: column; gap: var(--space-3);"
+      >
+      </div>
+    </div>
+  </div>
+
+  <div
+    class="drawer-tab-panel"
+    id="drawer-panel-vocabulary"
+    role="tabpanel"
+    aria-labelledby="drawer-tab-vocabulary"
+    hidden
+  >
+    <div
+      class="annotations-sync-bar"
+      id="vocabulary-sync-status"
+      data-status="confirmed"
+      role="status"
+      aria-live="polite"
+      hidden
+    >
+      <span class="annotations-sync-message" id="vocabulary-sync-message"></span>
+      <button
+        type="button"
+        class="annotations-sync-retry"
+        id="vocabulary-sync-retry"
+        hidden
+      >
+        Retry
+      </button>
+    </div>
+    <div class="annotations-drawer-body" id="vocabulary-drawer-body">
+      <div class="annotations-empty-state" id="vocabulary-empty-state">
+        <div class="annotations-empty-icon">📖</div>
+        <p style="font-weight: 500; margin: 0;">No saved words yet</p>
+        <p style="font-size: var(--text-footnote); margin: 0;">
+          Double-click any word in the article to look up definitions and save it here.
+        </p>
+      </div>
+      <div class="vocabulary-list" id="vocabulary-list" hidden></div>
+    </div>
+  </div>
+  <div class="annotations-drawer-footer">
+    <button
+      type="button"
+      class="annotation-action-btn annotations-drawer-export-btn"
+      id="drawer-export-btn"
+      title="Export notes and highlights as Markdown"
+      aria-label="Export Notes"
+    >
+      <span>📋</span> Export Notes
+    </button>
   </div>
 </aside>
 

@@ -2,8 +2,10 @@
 import 'toc-rail/style.css';
 import '../styles/layouts/post.css';
 import '../styles/components/annotations.css';
+import '../styles/components/dictionary.css';
 import type { CollectionEntry } from 'astro:content';
 import Comments from '../components/Comments.astro';
+import DictionaryPopover from '../components/DictionaryPopover.astro';
 import FeaturedPostGrid from '../components/FeaturedPostGrid.astro';
 import FormattedDate from '../components/FormattedDate.astro';
 import ImageLightbox from '../components/ImageLightbox.astro';
@@ -129,6 +131,18 @@ const jsonLd = serializeScriptJson({
                   <span class="notes-icon">✏️</span>
                   <span id="post-notes-count">0 notes</span>
                 </button>
+                <span class="dot">·</span>
+                <button
+                  type="button"
+                  class="post-notes-badge"
+                  id="post-vocab-toggle"
+                  data-count="0"
+                  aria-label="Open saved vocabulary"
+                  title="Open saved vocabulary words"
+                >
+                  <span class="notes-icon">📖</span>
+                  <span id="post-vocab-count">0 words</span>
+                </button>
               </>
             )
           }
@@ -178,6 +192,7 @@ const jsonLd = serializeScriptJson({
       slug && (
         <>
           <AnnotationToolbar />
+          <DictionaryPopover />
           <AnnotationsPanel slug={slug} />
         </>
       )

@@ -12,6 +12,7 @@ import config from './astro-theme-config.ts';
 import { toneExpressiveCodeOptions } from './src/config/expressive-code.ts';
 import { readingStateApiPlugin } from './src/server/plugins/reading-state.ts';
 import { annotationsApiPlugin } from './src/server/plugins/annotations.ts';
+import { vocabularyApiPlugin } from './src/server/plugins/vocabulary.ts';
 
 // https://astro.build/config
 const sitemapExcludedPaths = new Set(['/search/']);
@@ -69,6 +70,7 @@ export default defineConfig({
     plugins: [
       readingStateApiPlugin(),
       annotationsApiPlugin(),
+      vocabularyApiPlugin(),
     ],
   },
 });

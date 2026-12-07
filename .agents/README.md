@@ -65,6 +65,7 @@ Unified, chronological index of all retroactively created issues and plans mappe
 | **`stm-057`** | **Plan** | `feat` | Sticky Library Table Controls and Stats Bar | [`plans/stm-057-sticky-library-table-controls.md`](plans/stm-057-sticky-library-table-controls.md) |
 | **`stm-058`** | **Plan** | `feat` | Search Page Input Styled Like Graph Search Bar (with Clear Button) | [`plans/stm-058-search-page-input-consistency.md`](plans/stm-058-search-page-input-consistency.md) |
 | **`stm-059`** | **Issue** | `fix` | Reliable Annotation Persistence | [`issues/stm-059-reliable-annotation-persistence.md`](issues/stm-059-reliable-annotation-persistence.md) |
+| **`stm-060`** | **Plan** | `feat` | Double-Click Dictionary Popover and Vocabulary Tracker | [`plans/stm-060-double-click-dictionary-popover.md`](plans/stm-060-double-click-dictionary-popover.md) |
 
 ---
 

@@ -1,0 +1,88 @@
+<div
+  class="dictionary-popover"
+  id="dictionary-popover"
+  role="dialog"
+  aria-labelledby="dictionary-word"
+  tabindex="-1"
+  hidden
+>
+  <div class="dictionary-popover-header">
+    <div class="dictionary-word-group">
+      <button
+        type="button"
+        class="dictionary-back-btn"
+        id="dictionary-back-btn"
+        title="Back to previous word"
+        aria-label="Back to previous word"
+        hidden
+      >
+        ←
+      </button>
+      <h2 class="dictionary-word" id="dictionary-word" tabindex="-1"></h2>
+      <span class="dictionary-phonetic" id="dictionary-phonetic" hidden></span>
+      <button
+        type="button"
+        class="dictionary-audio-btn"
+        id="dictionary-audio-btn"
+        title="Listen to pronunciation"
+        aria-label="Listen to pronunciation"
+        hidden
+      >
+        🔊
+      </button>
+    </div>
+    <button
+      type="button"
+      class="dictionary-close-btn"
+      id="dictionary-close-btn"
+      title="Close dictionary"
+      aria-label="Close dictionary"
+    >
+      &times;
+    </button>
+  </div>
+
+  <div class="dictionary-action-row">
+    <button
+      type="button"
+      class="dictionary-save-btn"
+      id="dictionary-save-word-btn"
+      disabled
+    >
+      + Save Word
+    </button>
+    <span class="dictionary-saved-badge" id="dictionary-saved-badge" hidden>
+      ✓ Saved
+    </span>
+    <button
+      type="button"
+      class="dictionary-remove-btn"
+      id="dictionary-remove-word-btn"
+      hidden
+    >
+      Remove
+    </button>
+    <p class="dictionary-synonym-notice" id="dictionary-synonym-notice" hidden>
+      Return to the article word to save
+    </p>
+  </div>
+
+  <p class="sr-only" id="dictionary-live-status" role="status" aria-live="polite"></p>
+
+  <div class="dictionary-body" id="dictionary-body"></div>
+
+  <div class="dictionary-popover-footer">
+    <span class="dictionary-footer-hint" id="dictionary-footer-hint">
+      Click a definition to save only that meaning
+    </span>
+    <a
+      class="dictionary-source-link"
+      id="dictionary-source-link"
+      href="https://en.wiktionary.org/"
+      target="_blank"
+      rel="noopener noreferrer"
+    >
+      Wiktionary ↗
+    </a>
+  </div>
+</div>

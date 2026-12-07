@@ -123,6 +123,7 @@ mark.annotation-highlight[data-has-note='true']::after {
   display: flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   transition:
     transform 0.15s cubic-bezier(0.16, 1, 0.3, 1),
     box-shadow 0.15s ease;
@@ -331,11 +332,44 @@ mark.annotation-highlight[data-has-note='true']::after {
 
 .annotations-drawer-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  padding: var(--space-4) var(--space-5);
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-5);
   border-bottom: 1px solid var(--separator);
   background: var(--bg-secondary);
+  flex-shrink: 0;
+}
+
+.annotations-drawer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: var(--space-3) var(--space-5);
+  border-top: 1px solid var(--separator);
+  background: var(--bg-secondary);
+  flex-shrink: 0;
+}
+
+.annotations-drawer-export-btn {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--separator);
+  background: var(--bg-primary);
+  color: var(--label-primary);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+
+.annotations-drawer-export-btn:hover {
+  background: var(--fill-secondary);
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.annotations-drawer-export-btn:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
 }
 
 .annotations-drawer-title {
@@ -360,6 +394,7 @@ mark.annotation-highlight[data-has-note='true']::after {
   display: flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   transition:
     color 0.15s ease,
     background 0.15s ease;

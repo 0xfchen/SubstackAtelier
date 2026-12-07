@@ -175,7 +175,7 @@ describe('annotations API middleware', () => {
     const middleware = createAnnotationsMiddleware({
       filePath,
       now: () => '2026-11-24T20:10:00.000Z',
-      fs: {
+      fileSystem: {
         writeFile: async (targetPath, data, encoding) => {
           if (interceptWrite) {
             interceptWrite = false;

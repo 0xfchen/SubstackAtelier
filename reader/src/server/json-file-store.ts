@@ -52,7 +52,7 @@ export interface CreateJsonFileStoreOptions<TRecord> {
   filePath: string;
   createEmpty: () => TRecord;
   validate: (parsed: unknown) => TRecord;
-  fs?: Partial<JsonFileSystem>;
+  fileSystem?: Partial<JsonFileSystem>;
   space?: number;
 }
 
@@ -111,13 +111,14 @@ export function createJsonFileStore<TRecord>(
   const resolvedPath = path.resolve(options.filePath);
   const indentSpaces = options.space ?? 2;
   const fileSystem: JsonFileSystem = {
-    readFile: options.fs?.readFile ?? ((targetPath, encoding) => fs.readFile(targetPath, encoding)),
+    readFile:
+      options.fileSystem?.readFile ?? ((targetPath, encoding) => fs.readFile(targetPath, encoding)),
     writeFile:
-      options.fs?.writeFile ??
+      options.fileSystem?.writeFile ??
       ((targetPath, data, encoding) => fs.writeFile(targetPath, data, encoding)),
-    rename: options.fs?.rename ?? ((oldPath, newPath) => fs.rename(oldPath, newPath)),
-    unlink: options.fs?.unlink ?? ((targetPath) => fs.unlink(targetPath)),
-    mkdir: options.fs?.mkdir ?? ((dirPath, mkdirOptions) => fs.mkdir(dirPath, mkdirOptions)),
+    rename: options.fileSystem?.rename ?? ((oldPath, newPath) => fs.rename(oldPath, newPath)),
+    unlink: options.fileSystem?.unlink ?? ((targetPath) => fs.unlink(targetPath)),
+    mkdir: options.fileSystem?.mkdir ?? ((dirPath, mkdirOptions) => fs.mkdir(dirPath, mkdirOptions)),
   };
 
   const read = async (): Promise<TRecord> => {
